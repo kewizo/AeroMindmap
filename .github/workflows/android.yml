@@ -1,5 +1,9 @@
 name: Build AeroMindmap APK
 
+# 发版只需改这里的版本号：gradle 的 versionName 与产物名都由它生成。
+env:
+  APP_VERSION: '1.0.0'
+
 on:
   workflow_dispatch:
   push:
@@ -45,6 +49,12 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      # 把版本信息注入后续步骤：versionName 用 APP_VERSION，versionCode 用 run number 自增（加偏移避免与历史包号冲突）。
+      - name: Resolve app version
+        run: |
+          echo "AEROMINDMAP_VERSION_NAME=${APP_VERSION}" >> "$GITHUB_ENV"
+          echo "AEROMINDMAP_VERSION_CODE=$(( 1000 + ${GITHUB_RUN_NUMBER} ))" >> "$GITHUB_ENV"
+
       # 有签名 Secrets → 出 release APK；没有 Secrets → 明确降级为 debug APK（可直接安装，但不是正式签名）。
       - name: Prepare signing keystore
         id: keystore
@@ -85,24 +95,24 @@ jobs:
 
       - name: Rename release APK
         if: steps.keystore.outputs.signed == 'true'
-        run: cp android/app/build/outputs/apk/release/app-release.apk android/app/build/outputs/apk/release/AeroMindmap-1.0.0.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk "android/app/build/outputs/apk/release/AeroMindmap-${APP_VERSION}.apk"
 
       - name: Rename debug APK
         if: steps.keystore.outputs.signed == 'false'
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/debug/AeroMindmap-1.0.0.apk
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk "android/app/build/outputs/apk/debug/AeroMindmap-${APP_VERSION}.apk"
 
       - name: Upload release APK
         if: steps.keystore.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: AeroMindmap-1.0.0.apk
-          path: android/app/build/outputs/apk/release/AeroMindmap-1.0.0.apk
+          name: AeroMindmap-${{ env.APP_VERSION }}.apk
+          path: android/app/build/outputs/apk/release/AeroMindmap-${{ env.APP_VERSION }}.apk
           if-no-files-found: error
 
       - name: Upload debug APK
         if: steps.keystore.outputs.signed == 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: AeroMindmap-1.0.0.apk
-          path: android/app/build/outputs/apk/debug/AeroMindmap-1.0.0.apk
+          name: AeroMindmap-${{ env.APP_VERSION }}.apk
+          path: android/app/build/outputs/apk/debug/AeroMindmap-${{ env.APP_VERSION }}.apk
           if-no-files-found: error
