@@ -1,0 +1,15 @@
+{
+	"appId": "com.aeromindmap.app",
+	"appName": "AeroMindmap",
+	"webDir": "dist",
+	"android": {
+		"backgroundColor": "#F7F9FC"
+	},
+	"plugins": {
+		"StatusBar": {
+			"overlaysWebView": true,
+			"style": "DARK",
+			"backgroundColor": "#00000000"
+		}
+	}
+}
