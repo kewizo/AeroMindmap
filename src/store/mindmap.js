@@ -1,0 +1,1084 @@
+import { reactive, watch } from 'vue'
+import {
+  cloneNode,
+  countNodes,
+  createDocument as makeDocument,
+  createFolder as makeFolder,
+  createNode,
+  createSampleDoc,
+  DEFAULT_DOC_SETTINGS,
+  normalizeDocument,
+  normalizeFolder,
+  normalizeHighlightRanges,
+  uid,
+} from '../model/mindmap'
+import { htmlHasFormatting, parseRich, removeRichMedia, sanitizeRich } from '../model/rich'
+import {
+  deleteDocument as dbDeleteDocument,
+  deleteFolder as dbDeleteFolder,
+  getSettings,
+  listDocuments,
+  listFolders,
+  putDocument,
+  putFolder,
+  putSettings,
+} from './db'
+
+export const THEMES = [
+  {
+    name: '靛蓝',
+    primary: '#4C6FFF',
+    primary2: '#6D8BFF',
+    palette: ['#4C6FFF', '#6D8BFF', '#0E9681', '#E3A33C', '#5C9B83', '#D9694C'],
+    nodeFill: '#FFFFFF',
+    text: '#171A2B',
+    border: 'rgba(23, 26, 43, 0.12)',
+    canvas: '#F3F5FA',
+  },
+  {
+    name: '青碧',
+    primary: '#0EA5A4',
+    primary2: '#22C55E',
+    palette: ['#0EA5A4', '#22C55E', '#14B8A6', '#38BDF8', '#84CC16', '#06B6D4'],
+    nodeFill: '#F5FCFB',
+    text: '#2C4A46',
+    border: '#DCEDEA',
+    canvas: '#F4FAF9',
+  },
+  {
+    name: '珊瑚',
+    primary: '#FF6B6B',
+    primary2: '#FF9F43',
+    palette: ['#FF6B6B', '#FF9F43', '#F472B6', '#FB7185', '#FBBF24', '#F97316'],
+    nodeFill: '#FFF9F6',
+    text: '#5A3A34',
+    border: '#F6E3DD',
+    canvas: '#FFF8F5',
+  },
+  {
+    name: '紫罗兰',
+    primary: '#8B5CF6',
+    primary2: '#6366F1',
+    palette: ['#8B5CF6', '#6366F1', '#A855F7', '#EC4899', '#7C3AED', '#818CF8'],
+    nodeFill: '#FAF7FF',
+    text: '#41355C',
+    border: '#E9E2F7',
+    canvas: '#F8F6FF',
+  },
+  {
+    name: '森林',
+    primary: '#16A34A',
+    primary2: '#0D9488',
+    palette: ['#16A34A', '#0D9488', '#65A30D', '#059669', '#84CC16', '#14B8A6'],
+    nodeFill: '#F6FCF7',
+    text: '#2D4436',
+    border: '#DFEEE4',
+    canvas: '#F5FAF6',
+  },
+  {
+    name: '石墨',
+    primary: '#475569',
+    primary2: '#1E293B',
+    palette: ['#475569', '#64748B', '#0EA5E9', '#94A3B8', '#334155', '#38BDF8'],
+    nodeFill: '#F8FAFC',
+    text: '#334155',
+    border: '#E2E8F0',
+    canvas: '#F6F8FB',
+  },
+]
+
+export const DEFAULT_SETTINGS = {
+  appearance: 'system',
+  theme: '靛蓝',
+  homeView: 'grid',
+}
+
+export const state = reactive({
+  view: 'home',
+  docs: [],
+  folders: [],
+  folderId: null,
+  doc: null,
+  editorMode: 'map',
+  selectedId: null,
+  editingId: null,
+  history: [],
+  future: [],
+  savedAt: null,
+  ready: false,
+})
+
+export const settings = reactive({ ...DEFAULT_SETTINGS })
+
+export const clipboard = reactive({ node: null })
+
+/* 编辑态最近一次的文字选区（字符偏移），供工具栏高亮使用 */
+export const editorSelection = reactive({ id: null, start: 0, end: 0 })
+// 大纲/画布共用的单元格编辑态：对齐等操作需要按当前单元格生效。
+export const cellSelection = reactive({ id: null, row: -1, col: -1 })
+
+export const docClipboard = reactive({ doc: null })
+
+const LEGACY_DOC_KEY = 'aeromindmap.doc.v1'
+const LEGACY_SETTINGS_KEY = 'aeromindmap.settings.v1'
+
+let initialized = false
+let storageReady = true
+let saveTimer = null
+let settingsTimer = null
+
+function readLegacy(key) {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    localStorage.removeItem(key)
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function snapshotDoc(doc) {
+  return JSON.parse(JSON.stringify(doc))
+}
+
+function migrateLegacyDoc() {
+  const data = readLegacy(LEGACY_DOC_KEY)
+  if (!data || !data.root || !Array.isArray(data.root.children)) return null
+  return {
+    id: data.id || uid('doc'),
+    title: data.title || '我的导图',
+    updatedAt: data.updatedAt || Date.now(),
+    root: data.root,
+  }
+}
+
+export async function initStore() {
+  if (initialized) return
+  initialized = true
+
+  const legacySettings = readLegacy(LEGACY_SETTINGS_KEY) || {}
+  let storedSettings = {}
+  try {
+    storedSettings = await getSettings()
+  } catch {
+    storedSettings = {}
+  }
+  const saved = { ...legacySettings, ...storedSettings }
+  Object.assign(settings, DEFAULT_SETTINGS, {
+    appearance: saved.appearance || DEFAULT_SETTINGS.appearance,
+    theme: saved.theme || DEFAULT_SETTINGS.theme,
+    homeView: saved.homeView || DEFAULT_SETTINGS.homeView,
+  })
+
+  const legacyDocSettings = {}
+  for (const key of Object.keys(DEFAULT_DOC_SETTINGS)) {
+    if (saved[key] !== undefined) legacyDocSettings[key] = saved[key]
+  }
+
+  const prepareDoc = (doc) => {
+    const needsLegacy = !doc.settings
+    const normalized = normalizeDocument(doc)
+    if (needsLegacy) Object.assign(normalized.settings, legacyDocSettings)
+    return normalized
+  }
+
+  try {
+    const [docs, folders] = await Promise.all([listDocuments(), listFolders()])
+    let docList = docs
+    if (!docList.length) {
+      docList = [prepareDoc(migrateLegacyDoc() || createSampleDoc())]
+      await putDocument(snapshotDoc(docList[0]))
+    } else {
+      const pending = []
+      docList = docList.map((doc) => {
+        const needsWrite =
+          !doc.settings ||
+          Object.keys(DEFAULT_DOC_SETTINGS).some((key) => doc.settings[key] === undefined)
+        const normalized = prepareDoc(doc)
+        if (needsWrite) pending.push(normalized)
+        return normalized
+      })
+      if (pending.length) {
+        await Promise.all(pending.map((doc) => putDocument(snapshotDoc(doc))))
+      }
+    }
+    state.docs = docList
+    state.folders = folders.map((folder) => normalizeFolder(folder))
+    try {
+      await putSettings({ ...settings })
+    } catch {
+      /* ignore */
+    }
+  } catch (error) {
+    console.warn('本地数据库不可用，使用内存数据', error)
+    storageReady = false
+    state.docs = [prepareDoc(migrateLegacyDoc() || createSampleDoc())]
+    state.folders = []
+  }
+  state.ready = true
+}
+
+export function findNode(id, node = state.doc?.root, parent = null) {
+  if (!node || !id) return null
+  if (node.id === id) return { node, parent }
+  for (const child of node.children || []) {
+    const hit = findNode(id, child, node)
+    if (hit) return hit
+  }
+  return null
+}
+
+export function getSelected() {
+  return findNode(state.selectedId)?.node || null
+}
+
+export function select(id) {
+  state.selectedId = id
+  state.editingId = null
+}
+
+function snapshot() {
+  return JSON.stringify(state.doc)
+}
+
+function touch() {
+  if (state.doc) state.doc.updatedAt = Date.now()
+}
+
+function commit(mutate) {
+  if (!state.doc) return
+  state.history.push(snapshot())
+  if (state.history.length > 80) state.history.shift()
+  state.future.length = 0
+  mutate()
+  touch()
+}
+
+export function pushHistory() {
+  if (!state.doc) return
+  state.history.push(snapshot())
+  if (state.history.length > 80) state.history.shift()
+  state.future.length = 0
+}
+
+function ensureSelection() {
+  if (!findNode(state.selectedId)) {
+    state.selectedId = state.doc?.root?.id || null
+  }
+}
+
+function replaceDoc(next) {
+  if (!next) return
+  const index = state.docs.findIndex((item) => item.id === next.id)
+  if (index >= 0) state.docs[index] = next
+  state.doc = next
+}
+
+function scheduleSave() {
+  if (!state.doc) return
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(persistNow, 400)
+}
+
+async function persistNow() {
+  clearTimeout(saveTimer)
+  const doc = state.doc
+  if (!doc) return
+  doc.updatedAt = Date.now()
+  const index = state.docs.findIndex((item) => item.id === doc.id)
+  if (index >= 0) state.docs[index] = doc
+  try {
+    await putDocument(snapshotDoc(doc))
+    state.savedAt = Date.now()
+  } catch {
+    /* 保存失败时保持内存数据 */
+  }
+}
+
+watch(
+  () =>
+    state.doc
+      ? `${state.doc.title}|${state.doc.mode}|${state.doc.folderId}|${JSON.stringify(
+          state.doc.settings
+        )}|${JSON.stringify(state.doc.relations || [])}|${JSON.stringify(state.doc.root)}`
+      : '',
+  () => scheduleSave(),
+  { flush: 'post' }
+)
+
+watch(
+  settings,
+  () => {
+    clearTimeout(settingsTimer)
+    settingsTimer = setTimeout(() => {
+      putSettings({ ...settings }).catch(() => {})
+    }, 300)
+  },
+  { deep: true }
+)
+
+/* ------------------------------ 文件夹 ------------------------------ */
+
+export function folderPath(id = state.folderId) {
+  const chain = []
+  let current = state.folders.find((item) => item.id === id)
+  const guard = new Set()
+  while (current && !guard.has(current.id)) {
+    guard.add(current.id)
+    chain.unshift(current)
+    current = state.folders.find((item) => item.id === current.parentId)
+  }
+  return chain
+}
+
+export function openFolder(id) {
+  state.folderId = id || null
+}
+
+export async function createNewFolder(title = '新建文件夹', parentId = state.folderId) {
+  const folder = normalizeFolder(makeFolder(String(title || '').trim() || '新建文件夹', parentId || null))
+  state.folders.push(folder)
+  try {
+    await putFolder(snapshotDoc(folder))
+  } catch {
+    /* ignore */
+  }
+  return folder
+}
+
+export async function renameFolder(id, title) {
+  const folder = state.folders.find((item) => item.id === id)
+  if (!folder) return
+  folder.title = String(title || '').trim().slice(0, 40) || '新建文件夹'
+  folder.updatedAt = Date.now()
+  try {
+    await putFolder(snapshotDoc(folder))
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function removeFolder(id) {
+  const folder = state.folders.find((item) => item.id === id)
+  if (!folder) return
+  const ids = new Set([id])
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const item of state.folders) {
+      if (item.parentId && ids.has(item.parentId) && !ids.has(item.id)) {
+        ids.add(item.id)
+        changed = true
+      }
+    }
+  }
+
+  const docIds = state.docs.filter((doc) => ids.has(doc.folderId)).map((doc) => doc.id)
+  if (storageReady) {
+    await Promise.all([
+      ...[...ids].map((folderId) => dbDeleteFolder(folderId)),
+      ...docIds.map((docId) => dbDeleteDocument(docId)),
+    ])
+  }
+
+  state.folders = state.folders.filter((item) => !ids.has(item.id))
+  state.docs = state.docs.filter((doc) => !ids.has(doc.folderId))
+
+  if (folder.parentId && ids.has(state.folderId)) state.folderId = folder.parentId
+  else if (ids.has(state.folderId)) state.folderId = null
+
+  if (state.doc && docIds.includes(state.doc.id)) {
+    state.doc = null
+    state.selectedId = null
+    state.editingId = null
+    state.history.length = 0
+    state.future.length = 0
+    state.view = 'home'
+  }
+}
+
+export function folderItems(folderId = state.folderId) {
+  const folders = state.folders
+    .filter((item) => (item.parentId || null) === (folderId || null))
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+  const docs = state.docs
+    .filter((doc) => (doc.folderId || null) === (folderId || null))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  return { folders, docs }
+}
+
+/* ------------------------------ 文档 ------------------------------ */
+
+export function openDocument(id) {
+  const doc = state.docs.find((item) => item.id === id)
+  if (!doc) return
+  state.doc = doc
+  state.editorMode = doc.mode === 'outline' ? 'outline' : 'map'
+  state.selectedId = doc.root.id
+  state.editingId = null
+  state.history.length = 0
+  state.future.length = 0
+  state.view = 'editor'
+}
+
+export function goHome() {
+  persistNow()
+  state.view = 'home'
+  state.editingId = null
+}
+
+export function setEditorMode(mode) {
+  if (!state.doc) return
+  const next = mode === 'outline' ? 'outline' : 'map'
+  state.editorMode = next
+  state.doc.mode = next
+  state.editingId = null
+  touch()
+}
+
+export async function createNewDocument(title = '未命名导图', options = {}) {
+  const mode = options.mode === 'outline' ? 'outline' : 'map'
+  const folderId = options.folderId !== undefined ? options.folderId : state.folderId
+  const root = options.root || createNode('中心主题')
+  const doc = normalizeDocument(makeDocument(title, root, mode, folderId || null))
+  if (options.settings) Object.assign(doc.settings, options.settings)
+  state.docs.unshift(doc)
+  try {
+    await putDocument(snapshotDoc(doc))
+  } catch {
+    /* ignore */
+  }
+  openDocument(doc.id)
+  return doc
+}
+
+export async function renameDocument(id, title) {
+  const doc = state.docs.find((item) => item.id === id)
+  if (!doc) return
+  doc.title = String(title || '').trim().slice(0, 40) || '未命名导图'
+  doc.updatedAt = Date.now()
+  try {
+    await putDocument(snapshotDoc(doc))
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function duplicateDocument(id) {
+  const source = state.docs.find((item) => item.id === id)
+  if (!source) return null
+  const copy = normalizeDocument({
+    id: uid('doc'),
+    title: `${source.title} 副本`,
+    mode: source.mode,
+    folderId: source.folderId || null,
+    updatedAt: Date.now(),
+    settings: { ...source.settings },
+    root: cloneNode(source.root),
+  })
+  state.docs.unshift(copy)
+  try {
+    await putDocument(snapshotDoc(copy))
+  } catch {
+    /* ignore */
+  }
+  return copy
+}
+
+export function copyDocumentClipboard(id) {
+  const doc = state.docs.find((item) => item.id === id)
+  if (!doc) return false
+  docClipboard.doc = JSON.parse(JSON.stringify(doc))
+  return true
+}
+
+export async function pasteDocument(folderId = state.folderId) {
+  if (!docClipboard.doc) return null
+  const source = docClipboard.doc
+  const copy = normalizeDocument({
+    id: uid('doc'),
+    title: `${source.title || '未命名导图'} 副本`,
+    mode: source.mode === 'outline' ? 'outline' : 'map',
+    folderId: folderId || null,
+    updatedAt: Date.now(),
+    settings: { ...source.settings },
+    root: cloneNode(source.root),
+  })
+  state.docs.unshift(copy)
+  try {
+    await putDocument(snapshotDoc(copy))
+  } catch {
+    /* ignore */
+  }
+  return copy
+}
+
+export async function moveDocument(id, folderId) {
+  const doc = state.docs.find((item) => item.id === id)
+  if (!doc) return
+  doc.folderId = folderId || null
+  doc.updatedAt = Date.now()
+  try {
+    await putDocument(snapshotDoc(doc))
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function removeDocument(id) {
+  if (storageReady) await dbDeleteDocument(id)
+  state.docs = state.docs.filter((item) => item.id !== id)
+  if (state.doc?.id === id) {
+    state.doc = null
+    state.selectedId = null
+    state.editingId = null
+    state.history.length = 0
+    state.future.length = 0
+    state.view = 'home'
+  }
+}
+
+export function documentNodeCount(doc) {
+  return countNodes(doc?.root)
+}
+
+/* ------------------------------ 节点操作 ------------------------------ */
+
+export function addChild(parentId = state.selectedId, startEditing = true) {
+  const hit = findNode(parentId)
+  const parent = hit?.node || state.doc?.root
+  if (!parent) return null
+  const node = createNode('新主题')
+  commit(() => {
+    parent.children.push(node)
+    parent.collapsed = false
+  })
+  state.selectedId = node.id
+  state.editingId = startEditing ? node.id : null
+  return node.id
+}
+
+export function addSibling(id = state.selectedId, startEditing = true) {
+  const hit = findNode(id)
+  if (!hit || !hit.parent) return null
+  const node = createNode('新主题')
+  const siblings = hit.parent.children
+  const index = siblings.indexOf(hit.node)
+  commit(() => {
+    siblings.splice(index + 1, 0, node)
+  })
+  state.selectedId = node.id
+  state.editingId = startEditing ? node.id : null
+  return node.id
+}
+
+function subtreeContains(node, id) {
+  if (!node) return false
+  if (node.id === id) return true
+  return (node.children || []).some((child) => subtreeContains(child, id))
+}
+
+export function moveNode(id, targetId) {
+  const hit = findNode(id)
+  const targetHit = findNode(targetId)
+  if (!hit || !hit.parent || !targetHit) return false
+  if (id === targetId || subtreeContains(hit.node, targetId)) return false
+  const parent = hit.parent
+  const index = parent.children.indexOf(hit.node)
+  commit(() => {
+    if (index >= 0) parent.children.splice(index, 1)
+    targetHit.node.children.push(hit.node)
+    targetHit.node.collapsed = false
+  })
+  state.selectedId = id
+  state.editingId = null
+  return true
+}
+
+/** 拖动提交：把 id 移到 parentId 的第 index 个位置，改父级与排序一次完成。 */
+export function moveNodeTo(id, parentId, index) {
+  const hit = findNode(id)
+  const targetHit = findNode(parentId)
+  if (!hit || !hit.parent || !targetHit) return false
+  if (id === parentId || subtreeContains(hit.node, parentId)) return false
+  const oldParent = hit.parent
+  const oldIndex = oldParent.children.indexOf(hit.node)
+  let insertIndex = Math.max(0, Math.min(targetHit.node.children.length, Number(index) || 0))
+  if (oldParent === targetHit.node) {
+    if (oldIndex < insertIndex) insertIndex -= 1
+    if (insertIndex === oldIndex) return false
+  }
+  commit(() => {
+    if (oldIndex >= 0) oldParent.children.splice(oldIndex, 1)
+    targetHit.node.children.splice(insertIndex, 0, hit.node)
+    targetHit.node.collapsed = false
+  })
+  state.selectedId = id
+  state.editingId = null
+  return true
+}
+
+export function reorderSibling(id, targetId) {
+  const hit = findNode(id)
+  const targetHit = findNode(targetId)
+  if (!hit || !hit.parent || !targetHit) return false
+  if (hit.parent !== targetHit.parent || id === targetId) return false
+  const parent = hit.parent
+  const from = parent.children.indexOf(hit.node)
+  const to = parent.children.indexOf(targetHit.node)
+  if (from < 0 || to < 0 || from === to) return false
+  commit(() => {
+    parent.children.splice(from, 1)
+    parent.children.splice(to, 0, hit.node)
+  })
+  state.selectedId = id
+  state.editingId = null
+  return true
+}
+
+export function removeNode(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit || !hit.parent) return
+  const parent = hit.parent
+  const index = parent.children.indexOf(hit.node)
+  const removed = new Set()
+  const collect = (node) => {
+    removed.add(node.id)
+    for (const child of node.children || []) collect(child)
+  }
+  collect(hit.node)
+  commit(() => {
+    parent.children.splice(index, 1)
+    if (state.doc?.relations) {
+      state.doc.relations = state.doc.relations.filter(
+        (relation) => !removed.has(relation.from) && !removed.has(relation.to)
+      )
+    }
+  })
+  state.selectedId = parent.id
+  state.editingId = null
+}
+
+export function setText(id, text) {
+  const hit = findNode(id)
+  if (!hit) {
+    state.editingId = null
+    return
+  }
+  const raw = String(text ?? '')
+  const empty = !raw.trim()
+  const value = raw.trim() || '未命名主题'
+  const dropMedia = empty && !!(hit.node.image || hit.node.table)
+  if (hit.node.text !== value || hit.node.rich || dropMedia) {
+    commit(() => {
+      hit.node.text = value
+      hit.node.rich = ''
+      if (dropMedia) {
+        hit.node.image = null
+        hit.node.table = null
+      }
+    })
+  }
+  state.editingId = null
+}
+
+export function setRich(id, html) {
+  const hit = findNode(id)
+  if (!hit) {
+    state.editingId = null
+    return
+  }
+  const clean = sanitizeRich(html)
+  const plain = parseRich(clean)
+    .map((run) => run.text)
+    .join('')
+    .replace(/[\r\n]+$/, '')
+  const hasMedia = !!(hit.node.image || hit.node.table)
+  // 有媒体时允许文字为空，清空文字不应顺带删除媒体。
+  const value = plain.trim() ? plain : hasMedia ? '' : '未命名主题'
+  const nextRich = htmlHasFormatting(clean) ? clean : ''
+  if (hit.node.text !== value || hit.node.rich !== nextRich) {
+    commit(() => {
+      hit.node.text = value
+      hit.node.rich = nextRich
+    })
+  }
+  state.editingId = null
+}
+
+export function insertNodeLineBreak(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return
+  commit(() => {
+    hit.node.text = `${hit.node.text || ''}\n`
+    if (hit.node.rich) hit.node.rich = `${hit.node.rich}<br>`
+  })
+}
+
+export function setNodeTextLive(id, text) {
+  const hit = findNode(id)
+  if (!hit) return
+  const value = String(text ?? '')
+  const dropMedia = !value.trim() && !!(hit.node.image || hit.node.table)
+  if (hit.node.text === value && !hit.node.rich && !dropMedia) return
+  hit.node.text = value
+  hit.node.rich = ''
+  if (dropMedia) {
+    hit.node.image = null
+    hit.node.table = null
+  }
+  touch()
+}
+
+export function setNodeRichLive(id, html) {
+  const hit = findNode(id)
+  if (!hit) return ''
+  const clean = sanitizeRich(html)
+  const plain = parseRich(clean)
+    .map((run) => run.text)
+    .join('')
+    .replace(/[\r\n]+$/, '')
+  const value = plain.trim() ? plain : ''
+  const nextRich = htmlHasFormatting(clean) ? clean : ''
+  if (hit.node.text !== value || hit.node.rich !== nextRich) {
+    hit.node.text = value
+    hit.node.rich = nextRich
+    touch()
+  }
+  return clean
+}
+
+export function updateNodeStyle(patch, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return
+  commit(() => {
+    hit.node.style = { ...hit.node.style, ...patch }
+  })
+}
+
+function subtractHighlightRanges(ranges, start, end) {
+  const result = []
+  for (const [a, b] of ranges) {
+    if (b <= start || a >= end) {
+      result.push([a, b])
+      continue
+    }
+    if (a < start) result.push([a, start])
+    if (b > end) result.push([end, b])
+  }
+  return result
+}
+
+/**
+ * 切换荧光高亮。传入 range 时只作用于该字符范围；否则作用于整个节点。
+ * 若目标范围已被完全高亮则取消，否则补上。
+ */
+export function toggleHighlight(range = null, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return false
+  const node = hit.node
+  const length = String(node.text || '').length
+  const current = normalizeHighlightRanges(node.style?.highlightRanges, length)
+  let next
+  if (range && range.end > range.start) {
+    const start = Math.max(0, Math.min(length, Math.round(range.start)))
+    const end = Math.max(0, Math.min(length, Math.round(range.end)))
+    if (end > start) {
+      const covered = current.some(([a, b]) => a <= start && b >= end)
+      next = covered
+        ? subtractHighlightRanges(current, start, end)
+        : normalizeHighlightRanges([...current, [start, end]], length)
+    } else {
+      next = current.length ? [] : length ? [[0, length]] : []
+    }
+  } else {
+    next = current.length ? [] : length ? [[0, length]] : []
+  }
+  commit(() => {
+    node.style = { ...node.style, highlightRanges: next }
+  })
+  return next.length > 0
+}
+
+export function setNodeImage(id, image) {
+  const hit = findNode(id)
+  if (!hit) return
+  commit(() => {
+    hit.node.image = image && image.src ? { src: image.src, w: image.w, h: image.h } : null
+  })
+}
+
+export function updateNodeImageSize(id, width) {
+  const hit = findNode(id)
+  if (!hit?.node?.image) return
+  commit(() => {
+    hit.node.image.displayW = Math.max(24, Math.min(208, Math.round(Number(width) || 0)))
+  })
+}
+
+export function removeNodeImage(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit?.node?.image) return
+  commit(() => {
+    hit.node.image = null
+    hit.node.rich = removeRichMedia(hit.node.rich || '', 'image')
+  })
+}
+
+export function removeNodeTable(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit?.node?.table) return
+  commit(() => {
+    hit.node.table = null
+    hit.node.rich = removeRichMedia(hit.node.rich || '', 'table')
+  })
+}
+
+export function insertTable(rows, cols, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return null
+  const rowCount = Math.max(1, Math.min(20, Math.round(Number(rows) || 0)))
+  const colCount = Math.max(1, Math.min(20, Math.round(Number(cols) || 0)))
+  commit(() => {
+    hit.node.table = {
+      rows: rowCount,
+      cols: colCount,
+      cells: Array.from({ length: rowCount }, () => Array.from({ length: colCount }, () => '')),
+      colWidths: Array.from({ length: colCount }, () => 84),
+      rowHeights: Array.from({ length: rowCount }, () => 30),
+      aligns: Array.from({ length: rowCount }, () =>
+        Array.from({ length: colCount }, () => 'center')
+      ),
+    }
+  })
+  return hit.node.table
+}
+
+export function updateNodeTable(patch, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit?.node?.table) return
+  commit(() => {
+    hit.node.table = { ...hit.node.table, ...patch }
+  })
+}
+
+export function resizeTable(rows, cols, id = state.selectedId) {
+  const hit = findNode(id)
+  const table = hit?.node?.table
+  if (!table) return
+  const rowCount = Math.max(1, Math.min(20, Math.round(Number(rows) || 0)))
+  const colCount = Math.max(1, Math.min(20, Math.round(Number(cols) || 0)))
+  commit(() => {
+    hit.node.table = {
+      rows: rowCount,
+      cols: colCount,
+      cells: Array.from({ length: rowCount }, (_, r) =>
+        Array.from({ length: colCount }, (_, c) => String(table.cells?.[r]?.[c] ?? ''))
+      ),
+      colWidths: Array.from({ length: colCount }, (_, c) => table.colWidths?.[c] || 84),
+      rowHeights: Array.from({ length: rowCount }, (_, r) => table.rowHeights?.[r] || 30),
+      aligns: Array.from({ length: rowCount }, (_, r) =>
+        Array.from({ length: colCount }, (_, c) => {
+          const value = table.aligns?.[r]?.[c]
+          return value === 'left' || value === 'right' ? value : 'center'
+        })
+      ),
+    }
+  })
+}
+
+export function setTableCellAlign(row, col, align, id = state.selectedId) {
+  const hit = findNode(id)
+  const table = hit?.node?.table
+  if (!table) return
+  const r = Math.max(0, Math.min(table.rows - 1, Math.round(Number(row) || 0)))
+  const c = Math.max(0, Math.min(table.cols - 1, Math.round(Number(col) || 0)))
+  const value = align === 'left' || align === 'right' ? align : 'center'
+  commit(() => {
+    const aligns = Array.from({ length: table.rows }, (_, rowIndex) =>
+      Array.from({ length: table.cols }, (_, colIndex) => {
+        const current = table.aligns?.[rowIndex]?.[colIndex]
+        return current === 'left' || current === 'right' ? current : 'center'
+      })
+    )
+    aligns[r][c] = value
+    hit.node.table = { ...table, aligns }
+  })
+}
+
+export function setTableCell(row, col, text, id = state.selectedId) {
+  const hit = findNode(id)
+  const table = hit?.node?.table
+  if (!table) return
+  const r = Math.max(0, Math.min(table.rows - 1, Math.round(Number(row) || 0)))
+  const c = Math.max(0, Math.min(table.cols - 1, Math.round(Number(col) || 0)))
+  commit(() => {
+    if (!table.cells[r]) table.cells[r] = []
+    table.cells[r][c] = String(text ?? '')
+  })
+}
+
+export function addRelation(fromId, toId) {
+  const doc = state.doc
+  if (!doc || !fromId || !toId || fromId === toId) return null
+  if (!findNode(fromId) || !findNode(toId)) return null
+  if (!Array.isArray(doc.relations)) doc.relations = []
+  const exists = doc.relations.some(
+    (relation) =>
+      (relation.from === fromId && relation.to === toId) ||
+      (relation.from === toId && relation.to === fromId)
+  )
+  if (exists) return null
+  const relation = { id: uid('rel'), from: fromId, to: toId }
+  commit(() => {
+    doc.relations.push(relation)
+  })
+  return relation.id
+}
+
+export function removeRelation(id) {
+  const doc = state.doc
+  if (!doc?.relations?.length || !id) return
+  const index = doc.relations.findIndex((relation) => relation.id === id)
+  if (index < 0) return
+  commit(() => {
+    doc.relations.splice(index, 1)
+  })
+}
+
+export function setNodeLink(id, link) {
+  const hit = findNode(id)
+  if (!hit) return
+  commit(() => {
+    hit.node.link = String(link || '').trim()
+  })
+}
+
+export function beginEdit(id = state.selectedId) {
+  if (findNode(id)) {
+    state.selectedId = id
+    state.editingId = id
+  }
+}
+
+export function cancelEdit() {
+  state.editingId = null
+}
+
+export function toggleCollapse(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit || !hit.node.children.length) return
+  hit.node.collapsed = !hit.node.collapsed
+  touch()
+}
+
+/* ------------------------------ 大纲结构 ------------------------------ */
+
+export function indentNode(id) {
+  const hit = findNode(id)
+  if (!hit || !hit.parent) return false
+  const siblings = hit.parent.children
+  const index = siblings.indexOf(hit.node)
+  if (index <= 0) return false
+  const previous = siblings[index - 1]
+  commit(() => {
+    siblings.splice(index, 1)
+    previous.children.push(hit.node)
+    previous.collapsed = false
+  })
+  return true
+}
+
+export function outdentNode(id) {
+  const hit = findNode(id)
+  if (!hit || !hit.parent) return false
+  const parentHit = findNode(hit.parent.id)
+  if (!parentHit || !parentHit.parent) return false
+  const parent = hit.parent
+  const grand = parentHit.parent
+  const index = parent.children.indexOf(hit.node)
+  const parentIndex = grand.children.indexOf(parent)
+  if (index < 0 || parentIndex < 0) return false
+  commit(() => {
+    parent.children.splice(index, 1)
+    grand.children.splice(parentIndex + 1, 0, hit.node)
+  })
+  return true
+}
+
+/* ------------------------------ 应用内剪贴板 ------------------------------ */
+
+export function copySubtree(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return false
+  clipboard.node = JSON.parse(JSON.stringify(hit.node))
+  return true
+}
+
+export function cutSubtree(id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit || !hit.parent) return false
+  clipboard.node = JSON.parse(JSON.stringify(hit.node))
+  removeNode(id)
+  return true
+}
+
+export function pasteSubtree(targetId = state.selectedId) {
+  if (!clipboard.node) return false
+  const hit = findNode(targetId)
+  const target = hit?.node || state.doc?.root
+  if (!target) return false
+  const copy = cloneNode(clipboard.node)
+  commit(() => {
+    target.children.push(copy)
+    target.collapsed = false
+  })
+  state.selectedId = copy.id
+  state.editingId = null
+  return true
+}
+
+export function hasClipboard() {
+  return !!clipboard.node
+}
+
+/* ------------------------------ 撤销 / 重做 ------------------------------ */
+
+export function undo() {
+  if (!state.history.length) return
+  state.future.push(snapshot())
+  replaceDoc(JSON.parse(state.history.pop()))
+  state.editingId = null
+  ensureSelection()
+}
+
+export function redo() {
+  if (!state.future.length) return
+  state.history.push(snapshot())
+  replaceDoc(JSON.parse(state.future.pop()))
+  state.editingId = null
+  ensureSelection()
+}
+
+export function resetDocument() {
+  if (!state.doc) return
+  const sample = createSampleDoc()
+  commit(() => {
+    state.doc.title = sample.title
+    state.doc.root = sample.root
+  })
+  state.history.length = 0
+  state.future.length = 0
+  state.selectedId = state.doc.root.id
+  state.editingId = null
+}
+
+export function withAlpha(hex, alpha) {
+  const value = String(hex).replace('#', '')
+  const num = parseInt(value.length === 3 ? value.replace(/(.)/g, '$1$1') : value, 16)
+  const r = (num >> 16) & 255
+  const g = (num >> 8) & 255
+  const b = num & 255
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`
+}

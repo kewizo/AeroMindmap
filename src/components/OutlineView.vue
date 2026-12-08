@@ -1,0 +1,549 @@
+<script setup>
+import { computed, nextTick, ref } from 'vue'
+import FormatBar from './FormatBar.vue'
+import OutlineRichEditor from './OutlineRichEditor.vue'
+import {
+  addChild,
+  addSibling,
+  cellSelection,
+  findNode,
+  indentNode,
+  insertTable,
+  outdentNode,
+  removeNode,
+  select,
+  setNodeImage,
+  setTableCellAlign,
+  state,
+  updateNodeStyle,
+} from '../store/mindmap'
+
+const GUIDE_START = 10
+const GUIDE_UNIT = 14
+const GUIDE_TICK = 12.5
+
+function flatten(
+  node,
+  depth = 0,
+  parentId = null,
+  ancestors = [],
+  hasNext = false,
+  hasPrev = false,
+  output = []
+) {
+  output.push({ node, depth, parentId, ancestors, hasNext, hasPrev })
+  const children = node.children || []
+  children.forEach((child, index) => {
+    flatten(
+      child,
+      depth + 1,
+      node.id,
+      [...ancestors, { id: node.id, hasNext }],
+      index < children.length - 1,
+      index > 0,
+      output
+    )
+  })
+  return output
+}
+
+const rows = computed(() => {
+  if (!state.doc) return []
+  const list = flatten(state.doc.root)
+  const ends = new Array(list.length)
+  const stack = []
+  for (let index = 0; index < list.length; index += 1) {
+    while (stack.length && list[stack[stack.length - 1]].depth >= list[index].depth) {
+      ends[stack.pop()] = index - 1
+    }
+    stack.push(index)
+  }
+  while (stack.length) ends[stack.pop()] = list.length - 1
+
+  const indexById = new Map()
+  list.forEach((row, index) => {
+    row.index = index
+    row.subtreeEnd = ends[index]
+    indexById.set(row.node.id, index)
+  })
+  list.forEach((row) => {
+    row.ancestorRows = row.ancestors.map((ancestor) => indexById.get(ancestor.id))
+    // 每个祖先最后一个直接子级所在行，用于让竖向连接线在正确的位置收束。
+    row.ancestorLastChildRows = row.ancestors.map((ancestor) => {
+      const ancestorIndex = indexById.get(ancestor.id)
+      const ancestorRow = list[ancestorIndex]
+      if (!ancestorRow) return -1
+      const childDepth = ancestorRow.depth + 1
+      for (let index = ancestorRow.subtreeEnd; index > ancestorRow.index; index -= 1) {
+        if (list[index].depth === childDepth) return index
+      }
+      return -1
+    })
+  })
+  return list
+})
+
+const selectedRow = computed(
+  () => rows.value.find((row) => row.node.id === state.selectedId) || null
+)
+
+const selectedNode = computed(() => {
+  const row = selectedRow.value
+  if (!row) return null
+  const style = row.node.style || {}
+  return {
+    fontSize: Number(style.fontSize) || (row.depth === 0 ? 17 : 14),
+    bold: typeof style.bold === 'boolean' ? style.bold : row.depth <= 1,
+    italic: !!style.italic,
+    underline: !!style.underline,
+    align: ['left', 'center', 'right'].includes(style.align) ? style.align : 'center',
+    textColor: style.color || '',
+    bg: style.bg || '',
+  }
+})
+
+const canAddRow = computed(() => !!selectedRow.value)
+const cellAlignVisible = computed(
+  () => cellSelection.id === state.selectedId && cellSelection.row >= 0
+)
+
+function focusRow(id) {
+  nextTick(() => {
+    const el = document.querySelector(`.outline-rich-editor[data-node-id="${id}"]`)
+    if (!el) return
+    el.focus()
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    range.collapse(false)
+    const selection = window.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+  })
+}
+
+function onFocus(row) {
+  select(row.node.id)
+}
+
+function addRow() {
+  const row = selectedRow.value
+  if (row) addRowChild(row)
+}
+
+function addRowChild(row) {
+  if (!row) return
+  select(row.node.id)
+  const id = addChild(row.node.id, true)
+  if (id) focusRow(id)
+}
+
+function addRowSibling(row) {
+  if (!row) return
+  select(row.node.id)
+  const id = addSibling(row.node.id, false) || addChild(row.node.id, false)
+  if (id) focusRow(id)
+}
+
+function onTabRow(row, backward) {
+  if (!row) return
+  select(row.node.id)
+  if (backward) {
+    if (outdentNode(row.node.id)) focusRow(row.node.id)
+  } else if (indentNode(row.node.id)) {
+    focusRow(row.node.id)
+  }
+}
+
+function onEmptyBackspace(row) {
+  if (!row || !row.parentId) return
+  const list = rows.value
+  const index = list.findIndex((item) => item.node.id === row.node.id)
+  const previous = index > 0 ? list[index - 1] : null
+  removeNode(row.node.id)
+  if (previous) focusRow(previous.node.id)
+}
+
+function insertSoftBreak(row = selectedRow.value) {
+  const cellEl = document.querySelector('.outline-cell-editor')
+  if (cellEl) {
+    cellEl.focus()
+    const start = cellEl.selectionStart ?? cellEl.value.length
+    const end = cellEl.selectionEnd ?? start
+    cellEl.setRangeText('\n', start, end, 'end')
+    cellEl.dispatchEvent(new Event('input', { bubbles: true }))
+    return
+  }
+  if (!row) return
+  select(row.node.id)
+  const el = document.querySelector(`.outline-rich-editor[data-node-id="${row.node.id}"]`)
+  if (!el) return
+  el.focus()
+  const selection = window.getSelection()
+  let range = selection?.rangeCount ? selection.getRangeAt(0) : null
+  if (!range || !el.contains(range.startContainer)) {
+    range = document.createRange()
+    range.selectNodeContents(el)
+    range.collapse(false)
+  }
+  range.deleteContents()
+  const br = document.createElement('br')
+  range.insertNode(br)
+  const spacer = document.createTextNode('\u200b')
+  br.after(spacer)
+  range.setStartAfter(spacer)
+  range.collapse(true)
+  if (selection) {
+    selection.removeAllRanges()
+    selection.addRange(range)
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function activeCellAlign() {
+  if (cellSelection.id !== state.selectedId || cellSelection.row < 0) return ''
+  const table = findNode(cellSelection.id)?.node?.table
+  const value = table?.aligns?.[cellSelection.row]?.[cellSelection.col]
+  return value === 'left' || value === 'right' ? value : 'center'
+}
+
+function raiseRow(row) {
+  if (!row) return
+  select(row.node.id)
+  if (outdentNode(row.node.id)) focusRow(row.node.id)
+}
+
+function lowerRow(row) {
+  if (!row) return
+  select(row.node.id)
+  if (indentNode(row.node.id)) focusRow(row.node.id)
+}
+
+const fileInput = ref(null)
+const imageTargetId = ref('')
+const tablePickerOpen = ref(false)
+const tableTargetId = ref('')
+const tableRows = ref(3)
+const tableCols = ref(3)
+
+function pickImage(row) {
+  if (!row) return
+  select(row.node.id)
+  imageTargetId.value = row.node.id
+  fileInput.value?.click()
+}
+
+function onImageChange(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  const targetId = imageTargetId.value
+  if (!file || !targetId) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    const image = new Image()
+    image.onload = () => {
+      setNodeImage(targetId, {
+        src: reader.result,
+        w: image.naturalWidth,
+        h: image.naturalHeight,
+      })
+    }
+    image.src = String(reader.result)
+  }
+  reader.readAsDataURL(file)
+}
+
+function clampTableCount(value) {
+  const number = Math.round(Number(value))
+  if (!Number.isFinite(number)) return 3
+  return Math.min(10, Math.max(1, number))
+}
+
+function openTablePicker(row) {
+  if (!row) return
+  select(row.node.id)
+  tableTargetId.value = row.node.id
+  tableRows.value = 3
+  tableCols.value = 3
+  tablePickerOpen.value = true
+}
+
+function confirmTablePick() {
+  tableRows.value = clampTableCount(tableRows.value)
+  tableCols.value = clampTableCount(tableCols.value)
+  insertTable(tableRows.value, tableCols.value, tableTargetId.value)
+  tablePickerOpen.value = false
+}
+
+const mediaMenuOpen = ref(false)
+const mediaMenuPos = ref({ left: 0, top: 0 })
+
+function openMediaMenu(event) {
+  if (!selectedRow.value) return
+  const rect = event?.currentTarget?.getBoundingClientRect()
+  if (rect) {
+    mediaMenuPos.value = {
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 152)),
+      top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 108)),
+    }
+  }
+  mediaMenuOpen.value = true
+}
+
+function chooseImage() {
+  const row = selectedRow.value
+  mediaMenuOpen.value = false
+  if (row) pickImage(row)
+}
+
+function chooseTable() {
+  const row = selectedRow.value
+  mediaMenuOpen.value = false
+  if (row) openTablePicker(row)
+}
+
+function applyFormat({ type, value }) {
+  const node = selectedNode.value
+  if (!node) return
+  if (type === 'size') updateNodeStyle({ fontSize: value })
+  else if (type === 'align') {
+    if (cellSelection.id === state.selectedId && cellSelection.row >= 0 && cellSelection.col >= 0) {
+      setTableCellAlign(cellSelection.row, cellSelection.col, value, cellSelection.id)
+    } else {
+      updateNodeStyle({ align: value })
+    }
+  } else if (type === 'bold') updateNodeStyle({ bold: !node.bold })
+  else if (type === 'italic') updateNodeStyle({ italic: !node.italic })
+  else if (type === 'underline') updateNodeStyle({ underline: !node.underline })
+  else if (type === 'color') updateNodeStyle({ color: value })
+  else if (type === 'bg') updateNodeStyle({ bg: value })
+}
+
+function rowStyle(row) {
+  return { paddingLeft: `${GUIDE_START + row.depth * GUIDE_UNIT}px` }
+}
+
+function guides(row) {
+  const cols = []
+  const hasChildren = !!row.node.children?.length
+  for (let level = 0; level <= row.depth; level++) {
+    const left = GUIDE_START + level * GUIDE_UNIT + 2
+    if (level === row.depth) {
+      if (!row.hasPrev && !row.hasNext && !hasChildren) continue
+      cols.push({ left, upper: row.hasPrev, lower: row.hasNext || hasChildren })
+      continue
+    }
+    const ancestorIndex = row.ancestorRows[level]
+    if (ancestorIndex === undefined) continue
+    const ancestor = rows.value[ancestorIndex]
+    if (!ancestor) continue
+    if (ancestor.hasNext) {
+      // 祖先还有后续兄弟时，竖线要贯穿其整棵子树，避免层级线断裂。
+      cols.push({ left, full: true })
+      continue
+    }
+    const lastChildRow = row.ancestorLastChildRows[level]
+    if (lastChildRow === undefined || lastChildRow < 0 || row.index > lastChildRow) continue
+    if (row.index === lastChildRow) {
+      cols.push({ left, upper: true })
+    } else {
+      cols.push({ left, full: true })
+    }
+  }
+  return cols
+}
+
+function linkStyle(row) {
+  return {
+    left: `${GUIDE_START + (row.depth - 1) * GUIDE_UNIT + 2}px`,
+    top: `${GUIDE_TICK}px`,
+    // 连接段从上一层竖线一直连到当前行内容起点（bullet 5px + 间距 6px），
+    // 大纲内容统一左对齐，因此这个终点对同一层级是固定的。
+    width: `${GUIDE_UNIT + 9}px`,
+  }
+}
+</script>
+
+<template>
+  <div class="outline-view">
+    <FormatBar
+      v-if="selectedNode"
+      class="outline-format"
+      :node="selectedNode"
+      :align="activeCellAlign()"
+      :hide-align="!cellAlignVisible"
+      hide-bg
+      @apply="applyFormat"
+    >
+      <template #leading>
+        <button
+          class="fmt-btn"
+          :disabled="!canAddRow"
+          title="新增次级目录"
+          aria-label="新增次级目录"
+          @mousedown.prevent
+          @click="addRow"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4 6h9M4 12h6M4 18h9M18 13v7M14.5 16.5h7" />
+          </svg>
+        </button>
+        <button
+          class="fmt-btn"
+          title="行内换行"
+          aria-label="行内换行"
+          @mousedown.prevent
+          @click="insertSoftBreak()"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 6v5.5a3 3 0 0 1-3 3H5.5" />
+            <path d="M9 10.5L5 14l4 3.5" />
+          </svg>
+        </button>
+        <button
+          class="fmt-btn"
+          title="提升该节点目录"
+          aria-label="提升该节点目录"
+          :disabled="!selectedRow || selectedRow.depth < 2"
+          @mousedown.prevent
+          @click="raiseRow(selectedRow)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 6h16M8 12h12M4 18h16" />
+            <path d="M8 15l-4-3 4-3" />
+          </svg>
+        </button>
+        <button
+          class="fmt-btn"
+          title="降低该节点目录"
+          aria-label="降低该节点目录"
+          :disabled="!selectedRow || !selectedRow.hasPrev"
+          @mousedown.prevent
+          @click="lowerRow(selectedRow)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 6h16M4 12h12M4 18h16" />
+            <path d="M16 9l4 3-4 3" />
+          </svg>
+        </button>
+        <button
+          class="fmt-btn"
+          title="插入图片或表格"
+          aria-label="插入图片或表格"
+          :disabled="!selectedRow"
+          @mousedown.prevent
+          @click="openMediaMenu"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="4" width="6.6" height="6.6" rx="1.8" />
+            <rect x="13.4" y="4" width="6.6" height="6.6" rx="1.8" />
+            <rect x="4" y="13.4" width="6.6" height="6.6" rx="1.8" />
+            <rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.8" />
+          </svg>
+        </button>
+        <span class="fmt-sep"></span>
+      </template>
+    </FormatBar>
+
+    <div class="outline-list">
+      <div
+        v-for="row in rows"
+        :key="row.node.id"
+        class="outline-row"
+        :class="{ root: row.depth === 0, selected: row.node.id === state.selectedId }"
+        :style="rowStyle(row)"
+      >
+        <span class="outline-guides" aria-hidden="true">
+          <span
+            v-for="(guide, index) in guides(row)"
+            :key="index"
+            class="guide-col"
+            :class="{ full: guide.full, upper: guide.upper, lower: guide.lower }"
+            :style="{ left: `${guide.left}px` }"
+          ></span>
+          <span v-if="row.depth > 0" class="guide-link" :style="linkStyle(row)"></span>
+        </span>
+        <span class="outline-bullet" :class="{ root: row.depth === 0 }"></span>
+        <div class="outline-main">
+          <div class="outline-title-line">
+            <OutlineRichEditor
+              :node="row.node"
+              :depth="row.depth"
+              @focus="onFocus(row)"
+              @enter="addRowSibling(row)"
+              @tab="onTabRow(row, $event)"
+              @remove-empty="onEmptyBackspace(row)"
+            />
+            <span v-if="row.node.link" class="outline-tag">链接</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <input ref="fileInput" type="file" accept="image/*" hidden @change="onImageChange" />
+
+    <Teleport to=".app">
+      <div v-if="mediaMenuOpen" class="outline-media-layer" @click.self="mediaMenuOpen = false">
+        <div
+          class="outline-media-menu"
+          role="menu"
+          :style="{ left: `${mediaMenuPos.left}px`, top: `${mediaMenuPos.top}px` }"
+        >
+          <button class="more-action" role="menuitem" @click="chooseImage">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="3" />
+              <circle cx="8.5" cy="8.5" r="1.6" />
+              <path d="M21 15.5l-4.5-4.5L7 20" />
+            </svg>
+            <span>插入图片</span>
+          </button>
+          <button class="more-action" role="menuitem" @click="chooseTable">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+              <path d="M3.5 9.5h17M3.5 14.5h17M9 4.5v15M15 4.5v15" />
+            </svg>
+            <span>插入表格</span>
+          </button>
+        </div>
+      </div>
+    </Teleport>
+
+    <Teleport to=".app">
+      <div v-if="tablePickerOpen" class="table-picker-mask" @click.self="tablePickerOpen = false">
+        <section class="table-picker" role="dialog" aria-modal="true" aria-label="插入表格">
+          <header>
+            <strong>插入表格</strong>
+          </header>
+          <div class="table-picker-fields">
+            <label>
+              <span>行数</span>
+              <input
+                v-model.number="tableRows"
+                type="number"
+                min="1"
+                max="10"
+                inputmode="numeric"
+                @change="tableRows = clampTableCount(tableRows)"
+              />
+            </label>
+            <label>
+              <span>列数</span>
+              <input
+                v-model.number="tableCols"
+                type="number"
+                min="1"
+                max="10"
+                inputmode="numeric"
+                @change="tableCols = clampTableCount(tableCols)"
+              />
+            </label>
+          </div>
+          <p class="table-picker-note">最多 10 × 10</p>
+          <footer>
+            <button class="ghost-btn" @click="tablePickerOpen = false">取消</button>
+            <button class="ghost-btn primary" @click="confirmTablePick">插入</button>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+  </div>
+</template>

@@ -1,0 +1,221 @@
+let counter = 0
+
+export function uid(prefix = 'n') {
+  counter += 1
+  return `${prefix}_${Date.now().toString(36)}_${counter.toString(36)}${Math.random().toString(36).slice(2, 6)}`
+}
+
+export function createStyle() {
+  return {
+    fontSize: 0,
+    color: '',
+    bold: null,
+    italic: false,
+    underline: false,
+    align: 'center',
+    bg: '',
+    letterSpacing: 0,
+    lineSpacing: 0,
+    highlightRanges: [],
+  }
+}
+
+export function normalizeHighlightRanges(ranges, length) {
+  if (!Array.isArray(ranges)) return []
+  const limit = Math.max(0, Number(length) || 0)
+  const items = []
+  for (const range of ranges) {
+    const start = Number(Array.isArray(range) ? range[0] : range?.start)
+    const end = Number(Array.isArray(range) ? range[1] : range?.end)
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue
+    const a = Math.max(0, Math.min(limit, Math.round(Math.min(start, end))))
+    const b = Math.max(0, Math.min(limit, Math.round(Math.max(start, end))))
+    if (b > a) items.push([a, b])
+  }
+  items.sort((left, right) => left[0] - right[0])
+  const merged = []
+  for (const [a, b] of items) {
+    const last = merged[merged.length - 1]
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b)
+    else merged.push([a, b])
+  }
+  return merged
+}
+
+export function createNode(text = '新主题', children = []) {
+  return {
+    id: uid(),
+    text,
+    collapsed: false,
+    style: createStyle(),
+    rich: '',
+    image: null,
+    table: null,
+    link: '',
+    children,
+  }
+}
+
+export function createDocument(title = '未命名导图', root = createNode('中心主题'), mode = 'map', folderId = null) {
+  return {
+    id: uid('doc'),
+    kind: 'doc',
+    title,
+    mode,
+    folderId,
+    updatedAt: Date.now(),
+    relations: [],
+    root,
+  }
+}
+
+export function createFolder(title = '新建文件夹', parentId = null) {
+  return {
+    id: uid('fld'),
+    kind: 'folder',
+    title,
+    parentId,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  }
+}
+
+export function createSampleDoc() {
+  const doc = createDocument(
+    '产品规划',
+    createNode('产品规划', [
+      createNode('市场调研', [createNode('竞品分析'), createNode('用户访谈')]),
+      createNode('功能设计', [createNode('核心流程'), createNode('交互原型')]),
+      createNode('技术架构', [createNode('前端框架'), createNode('数据模型')]),
+      createNode('上线计划', [createNode('测试验收'), createNode('版本发布')]),
+    ])
+  )
+  const root = doc.root
+  root.style.bold = true
+  root.children[0].rich = '市场<b>调研</b>'
+  root.children[0].text = '市场调研'
+  root.children[1].style.bg = '#EEF4FF'
+  root.children[1].style.color = '#2F4FBF'
+  root.children[1].style.bold = true
+  root.children[2].children[0].rich = '前端<i>框架</i>'
+  root.children[2].children[0].text = '前端框架'
+  root.children[2].children[0].style.color = '#B45309'
+  return doc
+}
+
+export function cloneNode(node) {
+  const style = { ...createStyle(), ...(node.style || {}) }
+  style.highlightRanges = (node.style?.highlightRanges || []).map((range) => [...range])
+  return {
+    id: uid(),
+    text: node.text,
+    collapsed: !!node.collapsed,
+    style,
+    rich: node.rich || '',
+    image: node.image && node.image.src ? { ...node.image } : null,
+    table: node.table
+      ? {
+          ...node.table,
+          cells: (node.table.cells || []).map((row) => [...row]),
+          colWidths: [...(node.table.colWidths || [])],
+          rowHeights: [...(node.table.rowHeights || [])],
+          aligns: (node.table.aligns || []).map((row) => [...row]),
+        }
+      : null,
+    link: node.link || '',
+    children: (node.children || []).map(cloneNode),
+  }
+}
+
+export function normalizeNode(node) {
+  if (!node || typeof node !== 'object') return
+  if (typeof node.text !== 'string') node.text = '中心主题'
+  node.collapsed = !!node.collapsed
+  node.style = { ...createStyle(), ...(node.style || {}) }
+  if (typeof node.style.bold === 'string') node.style.bold = node.style.bold === 'true'
+  if (!['left', 'center', 'right'].includes(node.style.align)) node.style.align = 'center'
+  node.style.letterSpacing = Number(node.style.letterSpacing) || 0
+  node.style.lineSpacing = Number(node.style.lineSpacing) || 0
+  if (node.style.highlight && !Array.isArray(node.style.highlightRanges)) {
+    node.style.highlightRanges = node.text ? [[0, node.text.length]] : []
+  }
+  delete node.style.highlight
+  node.style.highlightRanges = normalizeHighlightRanges(node.style.highlightRanges, node.text.length)
+  if (typeof node.rich !== 'string') node.rich = ''
+  if (typeof node.link !== 'string') node.link = ''
+  if (!node.image || typeof node.image !== 'object' || !node.image.src) node.image = null
+  if (node.image && node.image.displayW !== undefined) {
+    node.image.displayW = Math.max(24, Number(node.image.displayW) || 0)
+  }
+  if (node.table && typeof node.table === 'object') {
+    const rows = Math.max(1, Math.min(20, Math.round(Number(node.table.rows) || 0)))
+    const cols = Math.max(1, Math.min(20, Math.round(Number(node.table.cols) || 0)))
+    const cells = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => String(node.table.cells?.[r]?.[c] ?? ''))
+    )
+    const colWidths = Array.from({ length: cols }, (_, c) =>
+      Math.max(36, Math.min(320, Math.round(Number(node.table.colWidths?.[c]) || 84)))
+    )
+    const rowHeights = Array.from({ length: rows }, (_, r) =>
+      Math.max(24, Math.min(160, Math.round(Number(node.table.rowHeights?.[r]) || 30)))
+    )
+    const aligns = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => {
+        const value = node.table.aligns?.[r]?.[c]
+        return value === 'left' || value === 'right' ? value : 'center'
+      })
+    )
+    node.table = { rows, cols, cells, colWidths, rowHeights, aligns }
+  } else {
+    node.table = null
+  }
+  if (!Array.isArray(node.children)) node.children = []
+  node.children.forEach(normalizeNode)
+}
+
+export const DEFAULT_DOC_SETTINGS = {
+  layout: 'both',
+  edge: 'curve',
+  background: 'dots',
+  colorMode: 'color',
+}
+
+export function normalizeDocument(doc) {
+  if (!doc || !doc.root) return doc
+  if (!doc.id) doc.id = uid('doc')
+  doc.kind = 'doc'
+  if (!doc.title) doc.title = '未命名导图'
+  if (!doc.updatedAt) doc.updatedAt = Date.now()
+  if (!['map', 'outline'].includes(doc.mode)) doc.mode = 'map'
+  if (doc.folderId === undefined) doc.folderId = null
+  doc.settings = { ...DEFAULT_DOC_SETTINGS, ...(doc.settings || {}) }
+  if (!['color', 'solid'].includes(doc.settings.colorMode)) doc.settings.colorMode = 'color'
+  delete doc.settings.hideGuides
+  doc.relations = Array.isArray(doc.relations)
+    ? doc.relations
+        .filter((relation) => relation && relation.from && relation.to && relation.from !== relation.to)
+        .map((relation, index) => ({
+          id: relation.id || `rel_${index}`,
+          from: relation.from,
+          to: relation.to,
+        }))
+    : []
+  normalizeNode(doc.root)
+  return doc
+}
+
+export function normalizeFolder(folder) {
+  if (!folder) return folder
+  if (!folder.id) folder.id = uid('fld')
+  folder.kind = 'folder'
+  if (!folder.title) folder.title = '新建文件夹'
+  if (folder.parentId === undefined) folder.parentId = null
+  if (!folder.createdAt) folder.createdAt = Date.now()
+  if (!folder.updatedAt) folder.updatedAt = folder.createdAt
+  return folder
+}
+
+export function countNodes(node) {
+  if (!node) return 0
+  return 1 + (node.children || []).reduce((total, child) => total + countNodes(child), 0)
+}
