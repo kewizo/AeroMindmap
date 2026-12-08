@@ -33,8 +33,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Install dependencies
         run: npm ci
@@ -45,6 +45,7 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      # 有签名 Secrets → 出 release APK；没有 Secrets → 明确降级为 debug APK（可直接安装，但不是正式签名）。
       - name: Prepare signing keystore
         id: keystore
         env:
@@ -56,7 +57,7 @@ jobs:
             echo "Using release signing from repository secrets."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Missing signing secrets, building an unsigned debug APK instead."
+            echo "::warning::Missing signing secrets. Falling back to an unsigned debug APK."
           fi
 
       - name: Build signed release APK
@@ -69,31 +70,39 @@ jobs:
           AEROMINDMAP_KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
         run: |
           if [ -z "$AEROMINDMAP_STORE_PASSWORD" ] || [ -z "$AEROMINDMAP_KEY_ALIAS" ] || [ -z "$AEROMINDMAP_KEY_PASSWORD" ]; then
-            echo "::error::AERO_KEYSTORE_BASE64 is set but the password / alias secrets are missing."
+            echo "::error::AERO_KEYSTORE_BASE64 is set but AERO_KEYSTORE_PASSWORD / AERO_KEY_ALIAS / AERO_KEY_PASSWORD is missing."
             exit 1
           fi
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      - name: Build debug APK
+      - name: Build debug APK (fallback)
         if: steps.keystore.outputs.signed == 'false'
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
+      - name: Rename release APK
+        if: steps.keystore.outputs.signed == 'true'
+        run: cp android/app/build/outputs/apk/release/app-release.apk android/app/build/outputs/apk/release/AeroMindmap-1.0.0.apk
+
+      - name: Rename debug APK
+        if: steps.keystore.outputs.signed == 'false'
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/debug/AeroMindmap-1.0.0.apk
+
       - name: Upload release APK
         if: steps.keystore.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: aeromindmap-release-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          name: AeroMindmap-1.0.0.apk
+          path: android/app/build/outputs/apk/release/AeroMindmap-1.0.0.apk
           if-no-files-found: error
 
       - name: Upload debug APK
         if: steps.keystore.outputs.signed == 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: aeromindmap-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: AeroMindmap-1.0.0.apk
+          path: android/app/build/outputs/apk/debug/AeroMindmap-1.0.0.apk
           if-no-files-found: error
