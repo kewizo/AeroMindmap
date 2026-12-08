@@ -33,8 +33,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
 
       - name: Install dependencies
         run: npm ci
@@ -56,7 +56,7 @@ jobs:
             echo "Using release signing from repository secrets."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Missing signing secrets. Falling back to an unsigned debug APK."
+            echo "::warning::Missing signing secrets, building an unsigned debug APK instead."
           fi
 
       - name: Build signed release APK
@@ -69,13 +69,13 @@ jobs:
           AEROMINDMAP_KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
         run: |
           if [ -z "$AEROMINDMAP_STORE_PASSWORD" ] || [ -z "$AEROMINDMAP_KEY_ALIAS" ] || [ -z "$AEROMINDMAP_KEY_PASSWORD" ]; then
-            echo "::error::AERO_KEYSTORE_BASE64 is set but AERO_KEYSTORE_PASSWORD / AERO_KEY_ALIAS / AERO_KEY_PASSWORD is missing."
+            echo "::error::AERO_KEYSTORE_BASE64 is set but the password / alias secrets are missing."
             exit 1
           fi
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      - name: Build debug APK (fallback)
+      - name: Build debug APK
         if: steps.keystore.outputs.signed == 'false'
         working-directory: android
         run: |
