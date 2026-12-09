@@ -2,7 +2,7 @@ name: Build AeroMindmap APK
 
 # 发版只需改这里的版本号：gradle 的 versionName 与产物名都由它生成。
 env:
-  APP_VERSION: '1.0.2'
+  APP_VERSION: '1.0.5'
 
 on:
   workflow_dispatch:
@@ -21,6 +21,8 @@ jobs:
   build-apk:
     name: Build installable APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,6 +57,23 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # 版本号唯一来源为 APP_VERSION；构建前写回 package.json，Vite 再注入前端。
+      - name: Sync package.json version
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version=process.env.APP_VERSION;fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+
+      # 解析 version.json 的线上地址，供 App 内更新检查使用（用户/组织页仓库会自动去掉重复路径）。
+      - name: Resolve update manifest URL
+        run: |
+          NAME="${GITHUB_REPOSITORY#*/}"
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          if [ "$NAME" = "${OWNER}.github.io" ]; then
+            URL="https://${OWNER}.github.io/version.json"
+          else
+            URL="https://${OWNER}.github.io/${NAME}/version.json"
+          fi
+          echo "VITE_UPDATE_URL=${URL}" >> "$GITHUB_ENV"
 
       - name: Build web assets
         run: npm run build
@@ -265,3 +284,88 @@ jobs:
           name: AeroMindmap-${{ env.APP_VERSION }}.apk
           path: android/app/build/outputs/apk/debug/AeroMindmap-${{ env.APP_VERSION }}.apk
           if-no-files-found: error
+
+      # 创建/更新版本 Release，并把本次 APK 上传为资产，供 App 内更新下载。
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${APP_VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading APK with --clobber."
+          else
+            gh release create "$TAG" --title "AeroMindmap ${APP_VERSION}" --notes "AeroMindmap ${APP_VERSION}"
+          fi
+          APK_PATH="$(ls android/app/build/outputs/apk/*/AeroMindmap-${APP_VERSION}.apk | head -n 1)"
+          gh release upload "$TAG" "$APK_PATH" --clobber
+
+  # 与 APK 并行执行：PWA 构建/发布失败不会影响上面的 APK 产物上传。
+  deploy-pwa:
+    name: Build PWA and deploy to GitHub Pages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # 与 APK job 同一版本来源，保证 Pages 站点「关于」页版本一致。
+      - name: Sync package.json version
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version=process.env.APP_VERSION;fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+
+      - name: Resolve update manifest URL
+        run: |
+          NAME="${GITHUB_REPOSITORY#*/}"
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          if [ "$NAME" = "${OWNER}.github.io" ]; then
+            URL="https://${OWNER}.github.io/version.json"
+          else
+            URL="https://${OWNER}.github.io/${NAME}/version.json"
+          fi
+          echo "VITE_UPDATE_URL=${URL}" >> "$GITHUB_ENV"
+
+      # configure-pages 会给出 /<仓库名> 形式的 base_path，供 Vite 生成正确的 manifest 路径。
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build PWA
+        env:
+          VITE_BASE: ${{ steps.pages.outputs.base_path }}/
+        run: npm run build
+
+      # 随 Pages 一起发布更新清单；apkUrl 指向本次 Release 资产。
+      - name: Write version.json
+        run: |
+          node -e "const fs=require('fs');const v=process.env.APP_VERSION;const code=1000+Number(process.env.GITHUB_RUN_NUMBER);const apkUrl='https://github.com/'+process.env.GITHUB_REPOSITORY+'/releases/download/v'+v+'/AeroMindmap-'+v+'.apk';fs.writeFileSync('dist/version.json',JSON.stringify({versionName:v,versionCode:code,apkUrl,notes:'AeroMindmap '+v},null,2))"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Print Pages URL
+        run: |
+          echo "PWA: ${{ steps.deployment.outputs.page_url }}" | tee -a "$GITHUB_STEP_SUMMARY"
