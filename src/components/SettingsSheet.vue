@@ -4,9 +4,18 @@ import LayoutPreview from './LayoutPreview.vue'
 import { LAYOUT_OPTIONS } from '../model/layoutPresets'
 import { state } from '../store/mindmap'
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'export'])
 
 const docSettings = computed(() => state.doc?.settings || {})
+
+function stepGap(key, delta) {
+  const current = Number(docSettings.value[key]) || 0
+  docSettings.value[key] = Math.max(-12, Math.min(48, current + delta))
+}
+
+function resetGap(key) {
+  docSettings.value[key] = 0
+}
 
 
 const layoutOptions = LAYOUT_OPTIONS
@@ -31,7 +40,7 @@ const colorModeOptions = [
 
 <template>
   <div class="sheet-mask" @click.self="emit('close')">
-    <section class="settings-sheet" role="dialog" aria-label="文档设置">
+    <section class="settings-sheet doc-settings" role="dialog" aria-label="文档设置">
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
         <h2>文档设置</h2>
@@ -45,19 +54,21 @@ const colorModeOptions = [
       <div class="sheet-body">
         <div class="settings-group">
           <div class="settings-label">导图样式</div>
-          <div class="layout-card-grid">
-            <button
-              v-for="option in layoutOptions"
-              :key="option.value"
-              class="layout-card"
-              :class="{ active: docSettings.layout === option.value }"
-              @click="docSettings.layout = option.value"
-            >
-              <span class="layout-preview" aria-hidden="true">
-                <LayoutPreview :value="option.value" />
-              </span>
-              <span class="layout-card-label">{{ option.label }}</span>
-            </button>
+          <div class="style-picker">
+            <div class="layout-card-grid">
+              <button
+                v-for="option in layoutOptions"
+                :key="option.value"
+                class="layout-card"
+                :class="{ active: docSettings.layout === option.value }"
+                @click="docSettings.layout = option.value"
+              >
+                <span class="layout-preview" aria-hidden="true">
+                  <LayoutPreview :value="option.value" />
+                </span>
+                <span class="layout-card-label">{{ option.label }}</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -95,6 +106,55 @@ const colorModeOptions = [
         </div>
 
         <div class="settings-group">
+          <div class="setting-row">
+            <div class="settings-label color-mode-label">水平间距</div>
+            <div class="gap-actions">
+              <button
+                class="gap-reset"
+                :disabled="(docSettings.hGap || 0) === 0"
+                @click="resetGap('hGap')"
+              >恢复默认</button>
+              <div class="stepper">
+                <button
+                  :disabled="(docSettings.hGap || 0) <= -12"
+                  aria-label="减小水平间距"
+                  @click="stepGap('hGap', -4)"
+                >−</button>
+                <em>{{ docSettings.hGap || 0 }}px</em>
+                <button
+                  :disabled="(docSettings.hGap || 0) >= 48"
+                  aria-label="增大水平间距"
+                  @click="stepGap('hGap', 4)"
+                >+</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="settings-label color-mode-label">垂直间距</div>
+            <div class="gap-actions">
+              <button
+                class="gap-reset"
+                :disabled="(docSettings.vGap || 0) === 0"
+                @click="resetGap('vGap')"
+              >恢复默认</button>
+              <div class="stepper">
+                <button
+                  :disabled="(docSettings.vGap || 0) <= -12"
+                  aria-label="减小垂直间距"
+                  @click="stepGap('vGap', -4)"
+                >−</button>
+                <em>{{ docSettings.vGap || 0 }}px</em>
+                <button
+                  :disabled="(docSettings.vGap || 0) >= 48"
+                  aria-label="增大垂直间距"
+                  @click="stepGap('vGap', 4)"
+                >+</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
           <div class="setting-row color-mode-row">
             <div class="settings-label color-mode-label">色彩模式</div>
             <div class="segmented color-mode-segmented">
@@ -108,6 +168,23 @@ const colorModeOptions = [
               </button>
             </div>
           </div>
+        </div>
+
+        <div class="settings-group">
+          <button class="setting-row entry-row" @click="emit('export')">
+            <div class="row-text"><span>导出</span></div>
+            <svg
+              class="entry-chevron"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M9 5l7 7-7 7" />
+            </svg>
+          </button>
         </div>
       </div>
     </section>

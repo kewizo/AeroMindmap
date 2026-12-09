@@ -57,6 +57,72 @@ export const BRANCH_COLORS = [
 
 export const BRANCH_COUNT = BRANCH_COLORS.length
 
+const branchPaletteCache = new Map()
+
+function parseHexColor(hex) {
+  const value = String(hex || '').trim()
+  if (!/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value)) return null
+  const raw = value.length === 4 ? value.replace(/(.)/g, '$1$1').slice(1) : value.slice(1)
+  const num = parseInt(raw, 16)
+  return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 }
+}
+
+function rgbToHsl({ r, g, b }) {
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const l = (max + min) / 2
+  if (max === min) return { h: 0, s: 0, l }
+  const d = max - min
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0)
+  else if (max === gn) h = (bn - rn) / d + 2
+  else h = (rn - gn) / d + 4
+  return { h: h * 60, s, l }
+}
+
+function hslToHex(h, s, l) {
+  const hue = ((h % 360) + 360) % 360
+  const c = (1 - Math.abs(2 * l - 1)) * s
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1))
+  const m = l - c / 2
+  let rgb
+  if (hue < 60) rgb = [c, x, 0]
+  else if (hue < 120) rgb = [x, c, 0]
+  else if (hue < 180) rgb = [0, c, x]
+  else if (hue < 240) rgb = [0, x, c]
+  else if (hue < 300) rgb = [x, 0, c]
+  else rgb = [c, 0, x]
+  return `#${rgb
+    .map((value) => Math.round((value + m) * 255).toString(16).padStart(2, '0'))
+    .join('')}`.toUpperCase()
+}
+
+/**
+ * 按主题主色生成协调的分支配色：
+ * 统一饱和度与明度，色相以 100° 步长错开，既避开主题色本身，
+ * 又保证相邻分支颜色差异明显，避免出现多组相近的绿/青色。
+ */
+export function buildBranchPalette(primary) {
+  const key = String(primary || '')
+  if (branchPaletteCache.has(key)) return branchPaletteCache.get(key)
+  const rgb = parseHexColor(key)
+  if (!rgb) {
+    branchPaletteCache.set(key, BRANCH_COLORS)
+    return BRANCH_COLORS
+  }
+  const hsl = rgbToHsl(rgb)
+  const saturation = Math.max(0.5, Math.min(0.72, hsl.s || 0.5))
+  const colors = Array.from({ length: 18 }, (_, index) =>
+    hslToHex(hsl.h + 30 + index * 100, saturation, 0.44)
+  )
+  branchPaletteCache.set(key, colors)
+  return colors
+}
+
 export const NODE_PAD_X = 14
 export const NODE_PAD_Y = 10
 export const LINE_H = 20
@@ -154,14 +220,6 @@ function resolveBase(node, depth) {
     lineSpacing: clamp(Number(style.lineSpacing) || 1.42, 1, 2.6),
     highlightRanges: style.highlightRanges,
   }
-}
-
-function buildRuns(node, base) {
-  let runs = node.rich ? parseRich(node.rich) : []
-  if (!runs.length) {
-    runs = [{ text: String(node.text ?? ''), bold: false, italic: false, underline: false, color: '' }]
-  }
-  return toRunItems(runs, base)
 }
 
 function buildRunsFromHtml(html, base) {
@@ -1335,6 +1393,14 @@ export function computeLayout(root, options = {}) {
   const edgeStyle = options.edge || 'curve'
   const colorMode = options.colorMode || 'color'
   const solidColor = options.primary || BRANCH_COLORS[0]
+  const branchColors = buildBranchPalette(options.primary || options.palette?.[0])
+  const branchCount = branchColors.length
+  // 导图上「−」只做本地隐藏展示，不写入 node.collapsed，避免影响大纲。
+  const collapsedIds = options.collapsedIds instanceof Set ? options.collapsedIds : null
+  const isCollapsed = (node) => !!node.collapsed || !!collapsedIds?.has(node.id)
+  // 文档设置里的节点间距增量；默认 0，保证旧文档布局与之前完全一致。
+  const hGap = Math.max(-12, Math.min(48, Number(options.hGap) || 0))
+  const vGap = Math.max(-12, Math.min(48, Number(options.vGap) || 0))
 
   const nodes = []
   const byId = new Map()
@@ -1395,18 +1461,20 @@ export function computeLayout(root, options = {}) {
       }
     }
 
-    // 富文本中的媒体标记决定内容顺序；旧文档没有标记时沿用原有块顺序。
-    const hasMediaMarkup = !!node.rich && node.rich.includes('data-inline-media')
-    const parsedBlocks = hasMediaMarkup ? splitRichMedia(node.rich) : []
-    const markerKinds = new Set(
-      parsedBlocks.filter((block) => block.type === 'media').map((block) => block.media)
+    // 段落是文本与对齐的唯一来源；媒体仍作为节点级块参与排版。
+    const paragraphs =
+      Array.isArray(node.paragraphs) && node.paragraphs.length
+        ? node.paragraphs
+        : [{ text: String(node.text ?? ''), align: base.align, html: node.rich || '' }]
+    const totalTextLength = paragraphs.reduce(
+      (total, paragraph, index) =>
+        total + String(paragraph.text ?? '').length + (index ? 1 : 0),
+      0
     )
+    const ranges = normalizeHighlightRanges(base.highlightRanges, totalTextLength)
+
     const sourceBlocks = []
-    if (markerKinds.size) {
-      parsedBlocks.forEach((block) => sourceBlocks.push(block))
-      if (node.image && !markerKinds.has('image')) sourceBlocks.push({ type: 'media', media: 'image' })
-      if (node.table && !markerKinds.has('table')) sourceBlocks.push({ type: 'media', media: 'table' })
-    } else if (compactMedia) {
+    if (compactMedia) {
       sourceBlocks.push({ type: 'text' })
       if (node.image) sourceBlocks.push({ type: 'media', media: 'image' })
       if (node.table) sourceBlocks.push({ type: 'media', media: 'table' })
@@ -1416,28 +1484,18 @@ export function computeLayout(root, options = {}) {
       if (node.table) sourceBlocks.push({ type: 'media', media: 'table' })
     }
 
-    const seenMedia = new Set()
     const drafts = []
-    let charLength = 0
     for (const source of sourceBlocks) {
       if (source.type === 'media') {
-        if (seenMedia.has(source.media)) continue
         const data = source.media === 'image' ? resolveImage() : resolveTable()
         if (!data) continue
-        seenMedia.add(source.media)
         drafts.push({ type: 'media', kind: source.media, data })
       } else {
-        const runs =
-          source.html === undefined ? buildRuns(node, base) : buildRunsFromHtml(source.html, base)
-        charLength += runs.reduce((total, run) => total + run.text.length, 0)
-        drafts.push({ type: 'text', runs })
+        drafts.push({ type: 'text' })
       }
     }
-    if (!drafts.length) {
-      drafts.push({ type: 'text', runs: buildRuns(node, base) })
-    }
+    if (!drafts.some((block) => block.type === 'text')) drafts.push({ type: 'text' })
 
-    const ranges = normalizeHighlightRanges(base.highlightRanges, charLength)
     const content = []
     let textWidth = 0
     let mediaWidth = 0
@@ -1448,16 +1506,36 @@ export function computeLayout(root, options = {}) {
         content.push(block)
         continue
       }
-      const length = block.runs.reduce((total, run) => total + run.text.length, 0)
-      const lines = wrapRuns(
-        block.runs,
-        Number.POSITIVE_INFINITY,
-        base.fontSize,
-        base.letterSpacing,
-        ranges,
-        charCursor
-      )
-      charCursor += length
+      const lines = []
+      for (const paragraph of paragraphs) {
+        const text = String(paragraph.text ?? '')
+        const runs = paragraph.html
+          ? buildRunsFromHtml(paragraph.html, base)
+          : toRunItems(
+              [{ text, bold: false, italic: false, underline: false, color: '' }],
+              base
+            )
+        const paragraphLines = wrapRuns(
+          runs,
+          Number.POSITIVE_INFINITY,
+          base.fontSize,
+          base.letterSpacing,
+          ranges,
+          charCursor
+        )
+        const align =
+          paragraph.align === 'left' || paragraph.align === 'right'
+            ? paragraph.align
+            : paragraph.align === 'center'
+              ? 'center'
+              : base.align
+        // 每段独立对齐，居中/右对齐按该段自身宽度重新计算。
+        paragraphLines.forEach((line) => {
+          line.align = align
+        })
+        lines.push(...paragraphLines)
+        charCursor += text.length + 1
+      }
       const hasText = lines.some((line) =>
         line.segments.some((segment) => String(segment.text || '').trim())
       )
@@ -1544,7 +1622,7 @@ export function computeLayout(root, options = {}) {
   }
 
   function placeNode(node, x, y, depth, side, branch, parentId, size) {
-    const branchIndex = branch == null ? null : branch % BRANCH_COUNT
+    const branchIndex = branch == null ? null : branch % branchCount
     const record = {
       id: node.id,
       text: node.text,
@@ -1560,9 +1638,10 @@ export function computeLayout(root, options = {}) {
           ? null
           : colorMode === 'solid'
             ? solidColor
-            : BRANCH_COLORS[branchIndex],
+            : branchColors[branchIndex],
       parentId,
       lines: size.lines,
+      paragraphs: Array.isArray(node.paragraphs) ? node.paragraphs : [],
       textBlocks: size.textBlocks,
       mediaBlocks: size.mediaBlocks,
       lineHeight: size.lineHeight,
@@ -1581,8 +1660,8 @@ export function computeLayout(root, options = {}) {
       table: size.table,
       link: node.link || '',
       childCount: node.children.length,
-      collapsed: !!node.collapsed,
-      hiddenCount: node.collapsed ? countDescendants(node) : 0,
+      collapsed: isCollapsed(node),
+      hiddenCount: isCollapsed(node) ? countDescendants(node) : 0,
     }
     nodes.push(record)
     byId.set(node.id, record)
@@ -1590,17 +1669,19 @@ export function computeLayout(root, options = {}) {
   }
 
   function siblingGap(size) {
-    return clamp(12 + size.height * 0.18 + Math.max(0, size.lines.length - 1) * 4, 16, 40)
+    const base = clamp(12 + size.height * 0.18 + Math.max(0, size.lines.length - 1) * 4, 16, 40)
+    return Math.max(4, base + vGap)
   }
 
   function branchGap(parentSize, childSize) {
     const lines = Math.max(parentSize.lines.length, childSize.lines.length)
-    return clamp(42 + (parentSize.height + childSize.height) * 0.08 + (lines - 1) * 4, 42, 80)
+    const base = clamp(42 + (parentSize.height + childSize.height) * 0.08 + (lines - 1) * 4, 42, 80)
+    return Math.max(16, base + hGap)
   }
 
   function subtreeHeight(node, depth) {
     const size = sizeOf(node, depth)
-    if (node.collapsed || !node.children.length) return size.height + siblingGap(size)
+    if (isCollapsed(node) || !node.children.length) return size.height + siblingGap(size)
     let total = 0
     for (const child of node.children) total += subtreeHeight(child, depth + 1)
     return Math.max(size.height + siblingGap(size), total)
@@ -1608,7 +1689,7 @@ export function computeLayout(root, options = {}) {
 
   function subtreeWidth(node, depth, gap = 28) {
     const size = sizeOf(node, depth)
-    if (node.collapsed || !node.children.length) return size.width
+    if (isCollapsed(node) || !node.children.length) return size.width
     let total = 0
     node.children.forEach((child, index) => {
       total += subtreeWidth(child, depth + 1, gap)
@@ -1620,7 +1701,7 @@ export function computeLayout(root, options = {}) {
   function placeSubtree(node, x, y, side, depth, branch, parentId) {
     const size = sizeOf(node, depth)
     placeNode(node, x, y, depth, side, branch, parentId, size)
-    if (node.collapsed || !node.children.length) return
+    if (isCollapsed(node) || !node.children.length) return
 
     let total = 0
     for (const child of node.children) total += subtreeHeight(child, depth + 1)
@@ -1640,11 +1721,11 @@ export function computeLayout(root, options = {}) {
 
   let fishboneSpine = null
 
-  if (!root.collapsed && root.children.length) {
+  if (!isCollapsed(root) && root.children.length) {
     if (mode === 'flowchart') {
-      const gap = 30
+      const gap = Math.max(14, 30 + hGap)
       const placeDown = (node, x, y, depth, branch) => {
-        if (node.collapsed || !node.children.length) return
+        if (isCollapsed(node) || !node.children.length) return
         const parentSize = sizeOf(node, depth)
         const widths = node.children.map((child) => subtreeWidth(child, depth + 1, gap))
         const total = widths.reduce((sum, value) => sum + value, 0) + gap * (node.children.length - 1)
@@ -1655,7 +1736,7 @@ export function computeLayout(root, options = {}) {
           const cx = cursor + width / 2
           const cy =
             y + parentSize.height / 2 + Math.max(34, siblingGap(parentSize) * 1.4) + childSize.height / 2
-          const childBranch = depth === 0 ? index % BRANCH_COUNT : branch
+          const childBranch = depth === 0 ? index % branchCount : branch
           placeNode(child, cx, cy, depth + 1, 0, childBranch, node.id, childSize)
           placeDown(child, cx, cy, depth + 1, childBranch)
           cursor += width + gap
@@ -1663,19 +1744,20 @@ export function computeLayout(root, options = {}) {
       }
       placeDown(root, 0, 0, 0, null)
     } else if (mode === 'timeline-h') {
-      const gap = 48
-      let cursor = rootSize.width / 2 + 80
+      const gap = Math.max(20, 48 + hGap)
+      const innerGap = Math.max(12, 28 + hGap)
+      let cursor = rootSize.width / 2 + 80 + hGap
       root.children.forEach((child, index) => {
-        const width = subtreeWidth(child, 1, 28)
+        const width = subtreeWidth(child, 1, innerGap)
         const childSize = sizeOf(child, 1)
         const cx = cursor + width / 2
-        const branch = index % BRANCH_COUNT
+        const branch = index % branchCount
         placeNode(child, cx, 0, 1, 0, branch, root.id, childSize)
         const placeDown = (node, x, y, depth, branchIndex) => {
-          if (node.collapsed || !node.children.length) return
+          if (isCollapsed(node) || !node.children.length) return
           const parentSize = sizeOf(node, depth)
-          const widths = node.children.map((item) => subtreeWidth(item, depth + 1, 28))
-          const total = widths.reduce((sum, value) => sum + value, 0) + 28 * (node.children.length - 1)
+          const widths = node.children.map((item) => subtreeWidth(item, depth + 1, innerGap))
+          const total = widths.reduce((sum, value) => sum + value, 0) + innerGap * (node.children.length - 1)
           let inner = x - total / 2
           node.children.forEach((item, itemIndex) => {
             const itemSize = sizeOf(item, depth + 1)
@@ -1685,7 +1767,7 @@ export function computeLayout(root, options = {}) {
               y + parentSize.height / 2 + Math.max(32, siblingGap(parentSize) * 1.3) + itemSize.height / 2
             placeNode(item, ix, iy, depth + 1, 0, branchIndex, node.id, itemSize)
             placeDown(item, ix, iy, depth + 1, branchIndex)
-            inner += itemWidth + 28
+            inner += itemWidth + innerGap
           })
         }
         placeDown(child, cx, 0, 1, branch)
@@ -1696,13 +1778,13 @@ export function computeLayout(root, options = {}) {
       root.children.forEach((child, index) => {
         const height = subtreeHeight(child, 1)
         const cy = cursor + height / 2
-        const branch = index % BRANCH_COUNT
+        const branch = index % branchCount
         placeSubtree(child, 0, cy, 1, 1, branch, root.id)
         cursor += height
       })
     } else if (mode === 'bubble') {
       const placeRadial = (node, depth, start, end, branch) => {
-        if (node.collapsed || !node.children.length) return
+        if (isCollapsed(node) || !node.children.length) return
         const children = node.children
         const parentSize = sizeOf(node, depth)
         const pad = Math.min(0.12, (end - start) * 0.12)
@@ -1712,11 +1794,13 @@ export function computeLayout(root, options = {}) {
           const childSize = sizeOf(child, depth + 1)
           const baseRadius = 170 + depth * 132
           const safeRadius =
-            radialExtent(parentSize, angle) + radialExtent(childSize, angle) + 40
+            radialExtent(parentSize, angle) +
+            radialExtent(childSize, angle) +
+            Math.max(20, 40 + hGap)
           const radius = Math.max(baseRadius, safeRadius)
           const cx = Math.cos(angle) * radius
           const cy = Math.sin(angle) * radius
-          const childBranch = depth === 0 ? index % BRANCH_COUNT : branch
+          const childBranch = depth === 0 ? index % branchCount : branch
           placeNode(child, cx, cy, depth + 1, 0, childBranch, node.id, childSize)
           placeRadial(
             child,
@@ -1735,24 +1819,24 @@ export function computeLayout(root, options = {}) {
         const height = subtreeHeight(child, 1)
         const cy = cursor + height / 2
         const childSize = sizeOf(child, 1)
-        const branch = index % BRANCH_COUNT
-        const nx = rootSize.width / 2 + 80 + childSize.width / 2
+        const branch = index % branchCount
+        const nx = rootSize.width / 2 + 80 + hGap + childSize.width / 2
         placeSubtree(child, nx, cy, 1, 1, branch, root.id)
         cursor += height
       })
     } else if (mode === 'fishbone') {
-      const spineGap = 250
+      const spineGap = Math.max(120, 250 + hGap)
       const startX = rootSize.width / 2 + 170
       const placeOutward = (node, x, y, depth, direction, branch) => {
-        if (node.collapsed || !node.children.length) return
+        if (isCollapsed(node) || !node.children.length) return
         const nodeSize = sizeOf(node, depth)
-        let cursor = y + direction * (nodeSize.height / 2 + 34)
+        let cursor = y + direction * (nodeSize.height / 2 + Math.max(16, 34 + vGap))
         for (const child of node.children) {
           const childSize = sizeOf(child, depth + 1)
           const cy = cursor + (direction * childSize.height) / 2
           placeNode(child, x, cy, depth + 1, 0, branch, node.id, childSize)
           placeOutward(child, x, cy, depth + 1, direction, branch)
-          cursor += direction * (childSize.height + 26)
+          cursor += direction * (childSize.height + Math.max(10, 26 + vGap))
         }
       }
       let lastX = 0
@@ -1761,18 +1845,18 @@ export function computeLayout(root, options = {}) {
         const direction = index % 2 === 0 ? -1 : 1
         const x = startX + index * spineGap + childSize.width / 2
         const y = direction * (112 + childSize.height / 2)
-        const branch = index % BRANCH_COUNT
+        const branch = index % branchCount
         placeNode(child, x, y, 1, 0, branch, root.id, childSize)
         placeOutward(child, x, y, 1, direction, branch)
         lastX = Math.max(lastX, x)
       })
       fishboneSpine = `M ${(rootSize.width / 2).toFixed(1)} 0 L ${(lastX + 80).toFixed(1)} 0`
     } else if (mode === 'org') {
-      const orgGap = clamp(24 + rootSize.height * 0.05, 24, 40)
+      const orgGap = Math.max(12, clamp(24 + rootSize.height * 0.05, 24, 40) + hGap)
 
       const subtreeWidth = (node, depth) => {
         const size = sizeOf(node, depth)
-        if (node.collapsed || !node.children.length) return size.width
+        if (isCollapsed(node) || !node.children.length) return size.width
         let total = 0
         node.children.forEach((child, index) => {
           total += subtreeWidth(child, depth + 1)
@@ -1782,7 +1866,7 @@ export function computeLayout(root, options = {}) {
       }
 
       const placeOrgChildren = (node, size, x, y, depth, branch) => {
-        if (node.collapsed || !node.children.length) return
+        if (isCollapsed(node) || !node.children.length) return
         const widths = node.children.map((child) => subtreeWidth(child, depth + 1))
         const total = widths.reduce((sum, value) => sum + value, 0) + orgGap * (node.children.length - 1)
         let cursor = x - total / 2
@@ -1792,7 +1876,7 @@ export function computeLayout(root, options = {}) {
           const cx = cursor + childWidth / 2
           const gap = Math.max(siblingGap(size), siblingGap(childSize))
           const cy = y + size.height / 2 + gap + childSize.height / 2
-          const childBranch = depth === 0 ? index % BRANCH_COUNT : branch
+          const childBranch = depth === 0 ? index % branchCount : branch
           placeNode(child, cx, cy, depth + 1, 0, childBranch, node.id, childSize)
           placeOrgChildren(child, childSize, cx, cy, depth + 1, childBranch)
           cursor += childWidth + orgGap
@@ -1835,7 +1919,7 @@ export function computeLayout(root, options = {}) {
           const childSize = sizeOf(entry.child, 1)
           const cy = cursor + entry.height / 2
           const nx = side * (rootSize.width / 2 + branchGap(rootSize, childSize) + childSize.width / 2)
-          const branch = entry.index % BRANCH_COUNT
+          const branch = entry.index % branchCount
           placeSubtree(entry.child, nx, cy, side, 1, branch, rootRecord.id)
           cursor += entry.height
         }

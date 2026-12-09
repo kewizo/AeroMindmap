@@ -1,18 +1,25 @@
 <script setup>
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import DocThumb from './DocThumb.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import FolderExportSheet from './FolderExportSheet.vue'
 import LayoutPreview from './LayoutPreview.vue'
+import ItemDetailSheet from './ItemDetailSheet.vue'
+import StoragePanel from './StoragePanel.vue'
 import { LAYOUT_OPTIONS } from '../model/layoutPresets'
 import { parseMarkdown } from '../utils/markdownImport'
+import { parseXmindFile } from '../utils/xmind'
 import {
   createNewDocument,
   createNewFolder,
   documentNodeCount,
+  duplicateDocument,
+  duplicateFolder,
   folderItems,
   folderPath,
   moveDocument,
+  moveFolder,
+  moveItems,
   openDocument,
   openFolder,
   removeDocument,
@@ -37,6 +44,7 @@ const pendingDelete = ref(null)
 const deleting = ref(false)
 const deleteError = ref('')
 const importInput = ref(null)
+const xmindInput = ref(null)
 const importError = ref('')
 const importing = ref(false)
 const folderExportItem = ref(null)
@@ -44,6 +52,16 @@ const collapsedFolders = reactive(new Set())
 const morePage = ref('menu')
 const appearanceOpen = ref(false)
 const themeOpen = ref(false)
+const selectMode = ref(false)
+const selectedItems = ref([])
+const moveBatch = ref(null)
+const detailItem = ref(null)
+const moveError = ref('')
+
+let pressTimer = null
+let pressPoint = null
+let pressItem = null
+let suppressClickUntil = 0
 
 const appearanceOptions = [
   { value: 'light', label: '浅色', hint: '始终使用浅色界面', icon: 'M12 4.5v2M12 17.5v2M4.5 12h2M17.5 12h2M6.7 6.7l1.4 1.4M15.9 15.9l1.4 1.4M17.3 6.7l-1.4 1.4M8.1 15.9l-1.4 1.4M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z' },
@@ -54,12 +72,20 @@ const appearanceOptions = [
 const menu = reactive({ visible: false, x: 0, y: 0, item: null })
 
 watch(tab, (value) => {
+  exitSelection()
   if (value === 'more') {
     morePage.value = 'menu'
     appearanceOpen.value = false
     themeOpen.value = false
   }
 })
+
+watch(
+  () => state.folderId,
+  () => exitSelection()
+)
+
+watch(query, () => exitSelection())
 
 const path = computed(() => folderPath(state.folderId))
 
@@ -97,6 +123,57 @@ const items = computed(() => [
 const totalFolders = computed(() => filteredFolders.value.length)
 const totalDocs = computed(() => filteredDocs.value.length)
 
+const movingItems = computed(() => {
+  if (moveBatch.value) return moveBatch.value
+  return moveItem.value ? [moveItem.value] : []
+})
+
+const movingFolderIds = computed(() => {
+  const blocked = new Set()
+  for (const item of movingItems.value) {
+    if (item.kind !== 'folder') continue
+    const stack = [item.id]
+    while (stack.length) {
+      const id = stack.pop()
+      if (!id || blocked.has(id)) continue
+      blocked.add(id)
+      for (const folder of state.folders) {
+        if (folder.parentId === id) stack.push(folder.id)
+      }
+    }
+  }
+  return blocked
+})
+
+// 文件夹不能移动到自身或自身的子目录，选择器中直接禁用这些目标。
+const blockedMoveFolderIds = movingFolderIds
+
+const moveSheetOpen = computed(() => !!moveItem.value || !!moveBatch.value)
+const moveSheetTitle = computed(() =>
+  moveBatch.value ? `移动 ${moveBatch.value.length} 项` : '移动到'
+)
+
+const moreTitle = computed(() => {
+  if (morePage.value === 'storage') return '存储管理'
+  if (morePage.value === 'about') return '关于'
+  return ''
+})
+
+function itemKey(item) {
+  return `${item.kind}-${item.id}`
+}
+
+function isSelected(item) {
+  const key = itemKey(item)
+  return selectedItems.value.some((entry) => itemKey(entry) === key)
+}
+
+const selectedCount = computed(() => selectedItems.value.length)
+
+const allSelected = computed(
+  () => items.value.length > 0 && items.value.every((item) => isSelected(item))
+)
+
 const folderChoices = computed(() => {
   const result = []
   const walk = (parentId, depth) => {
@@ -105,7 +182,13 @@ const folderChoices = computed(() => {
       .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
       .forEach((folder) => {
         const hasChildren = state.folders.some((item) => item.parentId === folder.id)
-        result.push({ id: folder.id, title: folder.title, depth, hasChildren })
+        result.push({
+          id: folder.id,
+          title: folder.title,
+          depth,
+          hasChildren,
+          disabled: blockedMoveFolderIds.value.has(folder.id),
+        })
         if (!collapsedFolders.has(folder.id)) walk(folder.id, depth + 1)
       })
   }
@@ -189,6 +272,88 @@ function openItem(item) {
     openDocument(item.id)
   }
 }
+
+/* ------------------------------ 多选 ------------------------------ */
+
+function exitSelection() {
+  selectMode.value = false
+  selectedItems.value = []
+  moveBatch.value = null
+  moveError.value = ''
+}
+
+function toggleSelect(item) {
+  const key = itemKey(item)
+  const index = selectedItems.value.findIndex((entry) => itemKey(entry) === key)
+  if (index >= 0) selectedItems.value.splice(index, 1)
+  else selectedItems.value.push(item)
+  if (!selectedItems.value.length) selectMode.value = false
+}
+
+function selectAllVisible() {
+  if (allSelected.value) {
+    // 只清空勾选，仍保留多选状态，方便继续点选其它项目。
+    selectedItems.value = []
+    return
+  }
+  selectedItems.value = [...items.value]
+  selectMode.value = true
+}
+
+function clearLongPress() {
+  if (pressTimer) clearTimeout(pressTimer)
+  pressTimer = null
+  pressPoint = null
+  pressItem = null
+}
+
+function startLongPress(event, item) {
+  if (selectMode.value || renamingKey.value) return
+  if (event.button !== undefined && event.button !== 0) return
+  if (event.target?.closest?.('.card-actions')) return
+  clearLongPress()
+  pressPoint = { x: event.clientX, y: event.clientY }
+  pressItem = item
+  pressTimer = setTimeout(() => {
+    pressTimer = null
+    const target = pressItem
+    pressItem = null
+    if (!target) return
+    selectMode.value = true
+    if (!isSelected(target)) toggleSelect(target)
+    suppressClickUntil = Date.now() + 700
+    try {
+      navigator.vibrate?.(12)
+    } catch {
+      /* ignore */
+    }
+  }, 480)
+}
+
+function handlePressMove(event) {
+  if (!pressTimer || !pressPoint) return
+  if (
+    Math.abs(event.clientX - pressPoint.x) > 10 ||
+    Math.abs(event.clientY - pressPoint.y) > 10
+  ) {
+    clearLongPress()
+  }
+}
+
+function onItemClick(item, event) {
+  if (Date.now() < suppressClickUntil) {
+    event?.preventDefault?.()
+    return
+  }
+  if (selectMode.value) {
+    toggleSelect(item)
+    return
+  }
+  openItem(item)
+}
+
+onBeforeUnmount(clearLongPress)
+
 
 function navigate(folderId) {
   query.value = ''
@@ -280,7 +445,7 @@ function openItemMenu(event, item) {
   event.stopPropagation()
   const rect = event.currentTarget.getBoundingClientRect()
   const width = 168
-  const height = item.kind === 'doc' ? 240 : 148
+  const height = item.kind === 'doc' ? 300 : 270
   menu.item = item
   menu.x = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
   menu.y = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - height - 8))
@@ -317,6 +482,28 @@ function triggerImport() {
   importInput.value?.click()
 }
 
+function triggerXmindImport() {
+  importError.value = ''
+  xmindInput.value?.click()
+}
+
+async function onXmindFile(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file || importing.value) return
+  importing.value = true
+  importError.value = ''
+  try {
+    const result = await parseXmindFile(file)
+    showNewMenu.value = false
+    await createNewDocument(result.title, { root: result.root, folderId: state.folderId })
+  } catch (error) {
+    importError.value = error?.message || '导入 XMind 失败，请检查文件'
+  } finally {
+    importing.value = false
+  }
+}
+
 async function onImportFile(event) {
   const file = event.target.files?.[0]
   event.target.value = ''
@@ -336,13 +523,32 @@ async function onImportFile(event) {
   }
 }
 
-function moveTarget(item) {
+function prepareMoveSheet() {
   closeMenu()
+  moveError.value = ''
   collapsedFolders.clear()
   state.folders.forEach((folder) => {
     if (state.folders.some((child) => child.parentId === folder.id)) collapsedFolders.add(folder.id)
   })
+}
+
+function closeMoveSheet() {
+  moveItem.value = null
+  moveBatch.value = null
+  moveError.value = ''
+}
+
+function moveTarget(item) {
+  prepareMoveSheet()
+  moveBatch.value = null
   moveItem.value = item
+}
+
+function openBatchMove() {
+  if (!selectedItems.value.length) return
+  prepareMoveSheet()
+  moveItem.value = null
+  moveBatch.value = [...selectedItems.value]
 }
 
 function exportFolder(item) {
@@ -355,9 +561,41 @@ const folderExportDocs = computed(() =>
   folderExportItem.value ? folderDocs(folderExportItem.value.id) : []
 )
 
-function confirmMove(folderId) {
-  if (moveItem.value) moveDocument(moveItem.value.id, folderId)
+async function confirmMove(folderId) {
+  if (moveBatch.value) {
+    const result = await moveItems(moveBatch.value, folderId)
+    if (result.failed) {
+      moveError.value = '部分项目无法移动到该目录，请重试'
+      return
+    }
+    moveBatch.value = null
+    exitSelection()
+    return
+  }
+  const item = moveItem.value
+  if (!item) return
+  if (item.kind === 'folder') {
+    const ok = await moveFolder(item.id, folderId)
+    if (!ok) {
+      moveError.value = '不能把文件夹移动到自身或子目录'
+      return
+    }
+  } else {
+    await moveDocument(item.id, folderId)
+  }
   moveItem.value = null
+}
+
+async function duplicateItem(item) {
+  closeMenu()
+  if (!item) return
+  if (item.kind === 'folder') await duplicateFolder(item.id)
+  else await duplicateDocument(item.id)
+}
+
+function openDetail(item) {
+  closeMenu()
+  if (item) detailItem.value = item
 }
 
 function renameFromMenu(item) {
@@ -369,7 +607,7 @@ function renameFromMenu(item) {
 <template>
   <div class="home">
     <template v-if="tab === 'files'">
-      <header class="home-head">
+      <header v-if="!selectMode" class="home-head">
         <div class="home-brand">
           <span class="home-logo" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -397,7 +635,22 @@ function renameFromMenu(item) {
             style="display: none"
             @change="onImportFile"
           />
+          <input
+            ref="xmindInput"
+            type="file"
+            accept=".xmind,application/vnd.xmind.workbook,application/zip"
+            style="display: none"
+            @change="onXmindFile"
+          />
         </div>
+      </header>
+
+      <header v-else class="home-head select-head">
+        <button class="text-btn" @click="exitSelection">取消</button>
+        <strong class="select-title">已选择 {{ selectedCount }} 项</strong>
+        <button class="text-btn" @click="selectAllVisible">
+          {{ allSelected ? '取消全选' : '全选' }}
+        </button>
       </header>
 
       <div v-if="showNewMenu" class="sheet-mask" @click.self="showNewMenu = false">
@@ -412,8 +665,10 @@ function renameFromMenu(item) {
             </button>
           </header>
           <div class="sheet-body">
-            <div v-if="newStep === 'menu'" class="settings-group">
-              <button class="export-item" :disabled="importing" @click="newStep = 'layout'">
+            <template v-if="newStep === 'menu'">
+              <div class="settings-group">
+                <div class="settings-label">新建</div>
+                <button class="export-item" :disabled="importing" @click="newStep = 'layout'">
                 <span class="export-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
                     <circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" />
@@ -440,7 +695,10 @@ function renameFromMenu(item) {
                 </span>
                 <span class="export-text"><strong>新建文件夹</strong></span>
               </button>
-              <button class="export-item" :disabled="importing" @click="triggerImport">
+              </div>
+              <div class="settings-group">
+                <div class="settings-label">导入</div>
+                <button class="export-item" :disabled="importing" @click="triggerImport">
                 <span class="export-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M12 16V4M7 9l5-5 5 5M5 20h14" />
@@ -450,7 +708,19 @@ function renameFromMenu(item) {
                   <strong>导入 Markdown{{ importing ? ' · 导入中…' : '' }}</strong>
                 </span>
               </button>
-            </div>
+              <button class="export-item" :disabled="importing" @click="triggerXmindImport">
+                <span class="export-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 4h9l5 5v11H5Z" />
+                    <path d="M14 4v5h5M12 11v6M9.5 14.5 12 17l2.5-2.5" />
+                  </svg>
+                </span>
+                <span class="export-text">
+                  <strong>导入 XMind{{ importing ? ' · 导入中…' : '' }}</strong>
+                </span>
+              </button>
+              </div>
+            </template>
             <template v-else>
               <div class="settings-group">
                 <div class="layout-card-grid">
@@ -525,9 +795,35 @@ function renameFromMenu(item) {
           v-for="item in items"
           :key="`${item.kind}-${item.id}`"
           class="doc-card"
-          :class="[item.kind, settings.homeView]"
+          :class="[
+            item.kind,
+            settings.homeView,
+            { selected: isSelected(item), selecting: selectMode },
+          ]"
+          @pointerdown="startLongPress($event, item)"
+          @pointermove="handlePressMove"
+          @pointerup="clearLongPress"
+          @pointercancel="clearLongPress"
+          @pointerleave="clearLongPress"
+          @contextmenu.prevent
         >
-          <div class="doc-open" role="button" tabindex="0" @click="openItem(item)" @keydown.enter.prevent="openItem(item)">
+          <span
+            v-if="selectMode"
+            class="select-check"
+            :class="{ checked: isSelected(item) }"
+            :aria-label="isSelected(item) ? '已选择' : '未选择'"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12.5l4.2 4.2L19 7" />
+            </svg>
+          </span>
+          <div
+            class="doc-open"
+            role="button"
+            tabindex="0"
+            @click="onItemClick(item, $event)"
+            @keydown.enter.prevent="onItemClick(item, $event)"
+          >
             <template v-if="settings.homeView === 'grid'">
               <div v-if="item.kind === 'folder'" class="doc-thumb folder-thumb">
                 <svg class="folder-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
@@ -573,7 +869,7 @@ function renameFromMenu(item) {
             </div>
           </div>
 
-          <div class="card-actions" @click.stop>
+          <div v-if="!selectMode" class="card-actions" @click.stop @pointerdown.stop>
             <button class="icon-btn menu-trigger" title="更多操作" aria-label="更多操作" @click.stop="openItemMenu($event, item)">
               <svg viewBox="0 0 24 24" fill="currentColor">
                 <circle cx="5" cy="12" r="1.7" />
@@ -619,7 +915,7 @@ function renameFromMenu(item) {
                 <path d="M15 5l-7 7 7 7" />
               </svg>
             </button>
-            <h1>关于</h1>
+            <h1>{{ moreTitle }}</h1>
           </div>
         </template>
       </header>
@@ -717,6 +1013,17 @@ function renameFromMenu(item) {
         </div>
 
         <div class="settings-group">
+          <button class="setting-row entry-row" @click="morePage = 'storage'">
+            <div class="row-text">
+              <span>存储管理</span>
+            </div>
+            <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 5l7 7-7 7" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="settings-group">
           <button class="setting-row entry-row" @click="morePage = 'about'">
             <div class="row-text">
               <span>关于</span>
@@ -726,6 +1033,10 @@ function renameFromMenu(item) {
             </svg>
           </button>
         </div>
+      </div>
+
+      <div v-else-if="morePage === 'storage'" class="more-settings">
+        <StoragePanel />
       </div>
 
       <div v-else class="more-settings">
@@ -755,8 +1066,23 @@ function renameFromMenu(item) {
             </div>
           </div>
         </div>
+
+        <div class="settings-group about-notes">
+          <p>已核查：导出文件只写入应用私有缓存目录用于系统分享，不会写入相册或公共下载目录；临时文件可在「存储管理」中清理。</p>
+        </div>
       </div>
     </template>
+  </div>
+
+  <div v-if="selectMode" class="select-actions" role="toolbar" aria-label="批量操作">
+    <span class="select-actions-count">已选 {{ selectedCount }} 项</span>
+    <button class="new-doc-btn" @click="openBatchMove">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
+        <path d="M12 10v6M9 13l3 3 3-3" />
+      </svg>
+      移动到…
+    </button>
   </div>
 
   <nav class="home-tabbar" aria-label="主导航">
@@ -781,6 +1107,8 @@ function renameFromMenu(item) {
     <template v-if="menu.item.kind === 'doc'">
       <button class="item-menu-btn" @click="exportItem(menu.item)">导出</button>
       <button class="item-menu-btn" @click="moveTarget(menu.item)">移动</button>
+      <button class="item-menu-btn" @click="duplicateItem(menu.item)">创建副本</button>
+      <button class="item-menu-btn" @click="openDetail(menu.item)">详情</button>
       <button class="item-menu-btn" @click="shareItem(menu.item)">分享</button>
       <div class="item-menu-sep"></div>
       <button class="item-menu-btn" @click="renameFromMenu(menu.item)">重命名</button>
@@ -788,18 +1116,21 @@ function renameFromMenu(item) {
     </template>
     <template v-else>
       <button class="item-menu-btn" @click="exportFolder(menu.item)">导出</button>
+      <button class="item-menu-btn" @click="moveTarget(menu.item)">移动</button>
+      <button class="item-menu-btn" @click="duplicateItem(menu.item)">创建副本</button>
+      <button class="item-menu-btn" @click="openDetail(menu.item)">详情</button>
       <div class="item-menu-sep"></div>
       <button class="item-menu-btn" @click="renameFromMenu(menu.item)">重命名</button>
       <button class="item-menu-btn danger" @click="deleteFromMenu(menu.item)">删除</button>
     </template>
   </div>
 
-  <div v-if="moveItem" class="sheet-mask" @click.self="moveItem = null">
-    <section class="settings-sheet move-sheet" role="dialog" aria-label="移动到">
+  <div v-if="moveSheetOpen" class="sheet-mask" @click.self="closeMoveSheet">
+    <section class="settings-sheet move-sheet" role="dialog" :aria-label="moveSheetTitle">
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
-        <h2>移动到</h2>
-        <button class="icon-btn" aria-label="关闭" @click="moveItem = null">
+        <h2>{{ moveSheetTitle }}</h2>
+        <button class="icon-btn" aria-label="关闭" @click="closeMoveSheet">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18" />
           </svg>
@@ -813,7 +1144,15 @@ function renameFromMenu(item) {
           class="move-row"
           :style="{ paddingLeft: `${folder.depth * 16}px` }"
         >
-          <button class="move-choice" @click="confirmMove(folder.id)">{{ folder.title }}</button>
+          <button
+            class="move-choice"
+            :disabled="folder.disabled"
+            :title="folder.disabled ? '不能移动到自身或子目录' : folder.title"
+            @click="confirmMove(folder.id)"
+          >
+            {{ folder.title }}
+            <small v-if="folder.disabled" class="move-choice-hint">不可选</small>
+          </button>
           <button
             v-if="folder.hasChildren"
             class="move-toggle"
@@ -827,6 +1166,7 @@ function renameFromMenu(item) {
             </svg>
           </button>
         </div>
+        <p v-if="moveError" class="move-error">{{ moveError }}</p>
       </div>
     </section>
   </div>
@@ -847,4 +1187,6 @@ function renameFromMenu(item) {
     :docs="folderExportDocs"
     @close="folderExportItem = null"
   />
+
+  <ItemDetailSheet v-if="detailItem" :item="detailItem" @close="detailItem = null" />
 </template>

@@ -1,3 +1,5 @@
+import { splitRichLines } from './rich'
+
 let counter = 0
 
 export function uid(prefix = 'n') {
@@ -18,6 +20,86 @@ export function createStyle() {
     lineSpacing: 0,
     highlightRanges: [],
   }
+}
+
+export function countTextLines(text) {
+  return Math.max(1, String(text ?? '').split('\n').length)
+}
+
+/* ------------------------------ 段落模型 ------------------------------ */
+// 对齐是段落属性，不再是「行下标数组」。段落形如 { text, align, html? }，
+// html 仅用于保存该段的富文本；没有富文本时只有 { text, align }。
+
+export function isValidAlign(value) {
+  return value === 'left' || value === 'center' || value === 'right'
+}
+
+function escapeParagraphText(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+export function normalizeParagraphs(list, fallbackAlign = 'center') {
+  const source = Array.isArray(list) ? list : []
+  const fallback = isValidAlign(fallbackAlign) ? fallbackAlign : 'center'
+  const result = source.map((item) => ({
+    text: String(item?.text ?? ''),
+    align: isValidAlign(item?.align) ? item.align : fallback,
+    html: typeof item?.html === 'string' ? item.html : '',
+  }))
+  if (!result.length) result.push({ text: '', align: fallback, html: '' })
+  return result
+}
+
+/** 老文档迁移：按换行拆段，对齐沿用 lineAligns，缺省用节点默认对齐。 */
+export function paragraphsFromLegacy(node) {
+  const fallback = isValidAlign(node?.style?.align) ? node.style.align : 'center'
+  const lines = String(node?.text ?? '').split('\n')
+  const aligns = Array.isArray(node?.lineAligns) ? node.lineAligns : []
+  const richLines = node?.rich ? splitRichLines(node.rich) : []
+  const paragraphs = lines.map((text, index) => ({
+    text,
+    align: isValidAlign(aligns[index]) ? aligns[index] : fallback,
+    html: richLines[index] || '',
+  }))
+  // 旧渲染会丢弃末尾占位换行产生的空行，迁移时保持同样视觉。
+  while (
+    paragraphs.length > 1 &&
+    !paragraphs[paragraphs.length - 1].text.trim() &&
+    !paragraphs[paragraphs.length - 1].html
+  ) {
+    paragraphs.pop()
+  }
+  return paragraphs
+}
+
+export function paragraphsToText(paragraphs) {
+  return (Array.isArray(paragraphs) ? paragraphs : []).map((item) => item.text ?? '').join('\n')
+}
+
+export function paragraphsToRich(paragraphs) {
+  const list = Array.isArray(paragraphs) ? paragraphs : []
+  if (!list.some((item) => item.html)) return ''
+  return list
+    .map((item) => item.html || escapeParagraphText(item.text).replace(/\n/g, '<br>'))
+    .join('<br>')
+}
+
+/** 把段落写回节点，并同步旧的 text / rich 字段，供导出与搜索继续使用。 */
+export function applyParagraphsToNode(node, list, fallbackAlign) {
+  if (!node) return []
+  const defaultAlign = isValidAlign(fallbackAlign)
+    ? fallbackAlign
+    : isValidAlign(node.style?.align)
+      ? node.style.align
+      : 'center'
+  node.paragraphs = normalizeParagraphs(list, defaultAlign)
+  node.text = paragraphsToText(node.paragraphs)
+  node.rich = paragraphsToRich(node.paragraphs)
+  delete node.lineAligns
+  return node.paragraphs
 }
 
 export function normalizeHighlightRanges(ranges, length) {
@@ -43,15 +125,21 @@ export function normalizeHighlightRanges(ranges, length) {
 }
 
 export function createNode(text = '新主题', children = []) {
+  const paragraphs = String(text ?? '')
+    .split('\n')
+    .map((line) => ({ text: line, align: 'center', html: '' }))
   return {
     id: uid(),
-    text,
+    text: paragraphsToText(paragraphs),
+    paragraphs,
+    // 段落对齐已是唯一来源，lineAligns 仅用于读取老文档。
     collapsed: false,
     style: createStyle(),
     rich: '',
     image: null,
     table: null,
     link: '',
+    note: '',
     children,
   }
 }
@@ -106,12 +194,21 @@ export function createSampleDoc() {
 export function cloneNode(node) {
   const style = { ...createStyle(), ...(node.style || {}) }
   style.highlightRanges = (node.style?.highlightRanges || []).map((range) => [...range])
+  const paragraphs = (Array.isArray(node.paragraphs) && node.paragraphs.length
+    ? node.paragraphs
+    : paragraphsFromLegacy(node)
+  ).map((item) => ({
+    text: String(item.text ?? ''),
+    align: isValidAlign(item.align) ? item.align : 'center',
+    html: typeof item.html === 'string' ? item.html : '',
+  }))
   return {
     id: uid(),
-    text: node.text,
+    text: paragraphsToText(paragraphs),
+    paragraphs,
     collapsed: !!node.collapsed,
     style,
-    rich: node.rich || '',
+    rich: paragraphsToRich(paragraphs),
     image: node.image && node.image.src ? { ...node.image } : null,
     table: node.table
       ? {
@@ -123,26 +220,44 @@ export function cloneNode(node) {
         }
       : null,
     link: node.link || '',
+    note: typeof node.note === 'string' ? node.note : '',
     children: (node.children || []).map(cloneNode),
   }
 }
 
 export function normalizeNode(node) {
   if (!node || typeof node !== 'object') return
-  if (typeof node.text !== 'string') node.text = '中心主题'
   node.collapsed = !!node.collapsed
   node.style = { ...createStyle(), ...(node.style || {}) }
   if (typeof node.style.bold === 'string') node.style.bold = node.style.bold === 'true'
   if (!['left', 'center', 'right'].includes(node.style.align)) node.style.align = 'center'
   node.style.letterSpacing = Number(node.style.letterSpacing) || 0
   node.style.lineSpacing = Number(node.style.lineSpacing) || 0
+  if (typeof node.rich !== 'string') node.rich = ''
+
+  const fallbackAlign = isValidAlign(node.style.align) ? node.style.align : 'center'
+  const hadParagraphs = Array.isArray(node.paragraphs) && node.paragraphs.length > 0
+  if (!hadParagraphs) {
+    if (typeof node.text !== 'string') node.text = '中心主题'
+    node.paragraphs = paragraphsFromLegacy(node)
+  } else {
+    node.paragraphs = normalizeParagraphs(node.paragraphs, fallbackAlign)
+    // 单段老富文本在已有 paragraphs 结构时补挂到第一段。
+    if (node.rich && node.paragraphs.length === 1 && !node.paragraphs[0].html) {
+      node.paragraphs[0].html = node.rich
+    }
+  }
+  node.text = paragraphsToText(node.paragraphs)
+  node.rich = paragraphsToRich(node.paragraphs)
+  delete node.lineAligns
+
   if (node.style.highlight && !Array.isArray(node.style.highlightRanges)) {
     node.style.highlightRanges = node.text ? [[0, node.text.length]] : []
   }
   delete node.style.highlight
   node.style.highlightRanges = normalizeHighlightRanges(node.style.highlightRanges, node.text.length)
-  if (typeof node.rich !== 'string') node.rich = ''
   if (typeof node.link !== 'string') node.link = ''
+  if (typeof node.note !== 'string') node.note = ''
   if (!node.image || typeof node.image !== 'object' || !node.image.src) node.image = null
   if (node.image && node.image.displayW !== undefined) {
     node.image.displayW = Math.max(24, Number(node.image.displayW) || 0)
@@ -178,6 +293,9 @@ export const DEFAULT_DOC_SETTINGS = {
   edge: 'curve',
   background: 'dots',
   colorMode: 'color',
+  // 节点间距增量（px）。默认 0 时与旧版布局完全一致。
+  hGap: 0,
+  vGap: 0,
 }
 
 export function normalizeDocument(doc) {
@@ -190,6 +308,13 @@ export function normalizeDocument(doc) {
   if (doc.folderId === undefined) doc.folderId = null
   doc.settings = { ...DEFAULT_DOC_SETTINGS, ...(doc.settings || {}) }
   if (!['color', 'solid'].includes(doc.settings.colorMode)) doc.settings.colorMode = 'color'
+  const normalizeGap = (value) => {
+    const number = Number(value)
+    if (!Number.isFinite(number)) return 0
+    return Math.max(-12, Math.min(48, Math.round(number / 4) * 4))
+  }
+  doc.settings.hGap = normalizeGap(doc.settings.hGap)
+  doc.settings.vGap = normalizeGap(doc.settings.vGap)
   delete doc.settings.hideGuides
   doc.relations = Array.isArray(doc.relations)
     ? doc.relations

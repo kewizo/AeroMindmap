@@ -56,12 +56,12 @@ npm run android    # 用 Android Studio 打开 android 工程
 | `AERO_KEY_ALIAS` | key 别名 |
 | `AERO_KEY_PASSWORD` | key 密码 |
 
-Artifacts 名称与产物路径：
+Artifacts 名称与产物路径（`<版本>` 取自工作流顶部的 `APP_VERSION`）：
 
 | Artifact | 文件路径 |
 | --- | --- |
-| `aeromindmap-release-apk` | `android/app/build/outputs/apk/release/app-release.apk` |
-| `aeromindmap-debug-apk` | `android/app/build/outputs/apk/debug/app-debug.apk` |
+| `AeroMindmap-<版本>.apk` | `android/app/build/outputs/apk/release/AeroMindmap-<版本>.apk` |
+| `AeroMindmap-<版本>.apk` | `android/app/build/outputs/apk/debug/AeroMindmap-<版本>.apk` |
 
 ### 本地打包
 
@@ -80,7 +80,7 @@ cd android
 ./gradlew assembleRelease
 ```
 
-产物：`android/app/build/outputs/apk/release/app-release.apk`
+产物：`android/app/build/outputs/apk/release/app-release.apk`（云打包会重命名为 `AeroMindmap-<版本>.apk`）
 
 不配置签名时可直接构建 debug 包：
 
@@ -93,5 +93,7 @@ cd android
 ## 版本信息
 
 - applicationId / namespace：`com.aeromindmap.app`
-- versionCode：`1`
-- versionName：`0.1.0`
+- versionName：由 `.github/workflows/android.yml` 顶部的 `APP_VERSION` 定义（当前 `1.0.0`），云打包时注入 gradle；本地构建回退为 `1.0.0`。
+- versionCode：云打包自动取 `1000 + GitHub run number`，无需手改；本地构建回退为 `2`。
+
+发版时只需修改 yml 顶部的 `APP_VERSION`，gradle 的 `versionName` 与 APK 产物名（`AeroMindmap-<版本>.apk`）会自动保持一致。

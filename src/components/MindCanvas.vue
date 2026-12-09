@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { computeLayout, NODE_PAD_X, NODE_PAD_Y, relationRoutes } from '../model/layout'
-import { splitRichMedia } from '../model/rich'
+import { htmlHasFormatting, richToPlain } from '../model/rich'
 import FormatBar from './FormatBar.vue'
 import {
   addChild,
@@ -22,7 +22,11 @@ import {
   removeRelation,
   moveNodeTo,
   select,
-  setRich,
+  setNodeParagraphs,
+  setNodeParagraphsLive,
+  setNodeAlignAll,
+  setParagraphAlign,
+  setReadOnly,
   setTableCell,
   setTableCellAlign,
   settings,
@@ -37,15 +41,22 @@ import {
 
 const wrap = ref(null)
 const svg = ref(null)
+const sceneRef = ref(null)
 const editorRef = ref(null)
 // 编辑态下按编辑器实际内容撑开节点卡片，避免内容超出卡片。
 const editorBox = ref({ w: 0, h: 0 })
-const draftHtml = ref('')
+// 编辑浮层里光标所在段落，用于让格式栏的对齐按钮作用于当前段。
+const activeEditorLine = ref(0)
 const ZWSP = '\u200b'
 const INLINE_MEDIA_SELECTOR = '[data-inline-media]'
 const HIGHLIGHT_FILL = '#FDE047'
 
 const view = reactive({ x: 0, y: 0, k: 1 })
+// 手势期间直接改写外层 <g> 的 transform，避免每帧触发整棵节点树的 Vue 重渲染。
+// 刻意不用响应式标记，避免标记变化本身又触发一次整树渲染把临时 transform 覆盖掉。
+let viewTransient = false
+let transientView = null
+let transientCommitTimer = 0
 const isPanning = ref(false)
 
 const MIN_K = 0.25
@@ -57,6 +68,9 @@ let viewAnimation = 0
 let viewAnimationDone = null
 let longPressTimer = null
 let longPressStart = null
+// 双指手势的统一起点快照：进入捏合时用来还原被首指误选中的节点。
+let gestureSelection = null
+let pinched = false
 let tapCenterTimer = null
 let lastTap = { id: null, at: 0 }
 let nodeTap = null
@@ -65,6 +79,8 @@ let suppressEditorBlur = false
 let renamePendingId = null
 let renameToken = 0
 const dragState = ref(null)
+// 导图节点旁「−」只在本画布隐藏子级，不写入 node.collapsed，避免同步影响大纲。
+const mapHidden = reactive(new Set())
 
 const menu = reactive({ visible: false, x: 0, y: 0, nodeId: null })
 
@@ -76,8 +92,11 @@ const layout = computed(() =>
     mode: docSettings.value.layout || 'both',
     edge: docSettings.value.edge || 'curve',
     colorMode: docSettings.value.colorMode || 'color',
+    hGap: docSettings.value.hGap || 0,
+    vGap: docSettings.value.vGap || 0,
     primary: theme.value.primary,
     palette: theme.value.palette,
+    collapsedIds: mapHidden,
   })
 )
 
@@ -85,6 +104,16 @@ const selectedNode = computed(() => layout.value.byId.get(state.selectedId) || n
 const editingNode = computed(() =>
   state.editingId ? layout.value.byId.get(state.editingId) || null : null
 )
+
+// 格式栏对齐状态跟随当前段落，而不是整个节点。
+const formatBarAlign = computed(() => {
+  if (activeCellAlign()) return activeCellAlign()
+  if (state.editingId && editingNode.value) {
+    const paragraph = editingNode.value.paragraphs?.[activeEditorLine.value]
+    return normalizeAlign(paragraph?.align, editingNode.value.align)
+  }
+  return selectedNode.value?.align || ''
+})
 
 const backgroundFill = computed(() => {
   if (docSettings.value.background === 'dots') return 'url(#dotPattern)'
@@ -258,7 +287,7 @@ const cellText = ref('')
 const cellInputRef = ref(null)
 
 function openCellEdit(node, row, col) {
-  if (!node?.table) return
+  if (state.readOnly || !node?.table) return
   if (state.editingId) commitEdit()
   cancelPendingRename()
   select(node.id)
@@ -333,37 +362,83 @@ function inlineTableHtml(nodeId, table) {
   return `<span class="inline-media inline-media-table" data-inline-media="table" data-node-id="${escapeAttr(nodeId)}" contenteditable="false"><table style="width:${table.width * scale}px;height:${table.height * scale}px"><tbody>${rows}</tbody></table></span>`
 }
 
+function normalizeAlign(value, fallback = 'center') {
+  if (value === 'left' || value === 'right' || value === 'center') return value
+  return fallback === 'left' || fallback === 'right' ? fallback : 'center'
+}
+
 /**
- * 编辑态把图片/表格作为行内对象拼进同一段可编辑内容，非编辑态仍走原有布局。
+ * 编辑态按 Word 段落模型渲染：每段一个块并独立设置 text-align。
  */
 function buildEditorHtml(node, record) {
-  const textHtml =
-    node.rich && String(node.text || '').trim()
-      ? node.rich
-      : escapeHtml(node.text || '').replace(/\n/g, '<br>')
+  const fallbackAlign = normalizeAlign(node?.style?.align)
+  const paragraphs =
+    Array.isArray(node.paragraphs) && node.paragraphs.length
+      ? node.paragraphs
+      : [{ text: node.text || '', align: fallbackAlign, html: '' }]
+  const blocks = paragraphs.map((paragraph, index) => {
+    const html = paragraph.html || escapeHtml(paragraph.text || '')
+    return `<div class="node-editor-paragraph" data-index="${index}" style="text-align:${normalizeAlign(
+      paragraph.align,
+      fallbackAlign
+    )}">${html || '<br>'}</div>`
+  })
   const imageHtml = record?.image ? inlineImageHtml(node.id, record.image) : ''
   const tableHtml = record?.table ? inlineTableHtml(node.id, record.table) : ''
-  if (!imageHtml && !tableHtml) return textHtml
   const compact = (docSettings.value.layout || 'both') === 'bubble'
-  const parsed = node.rich && node.rich.includes('data-inline-media') ? splitRichMedia(node.rich) : []
-  const hasMarkers = parsed.some((block) => block.type === 'media')
-  let parts
-  if (hasMarkers) {
-    // 媒体已是富文本里的行内标记，按原顺序还原成可编辑的行内对象。
-    const kinds = new Set(parsed.filter((block) => block.type === 'media').map((block) => block.media))
-    parts = parsed.map((block) => {
-      if (block.type === 'text') return block.html
-      return block.media === 'image' ? imageHtml : block.media === 'table' ? tableHtml : ''
-    })
-    if (record?.image && !kinds.has('image')) parts.push(imageHtml)
-    if (record?.table && !kinds.has('table')) parts.push(tableHtml)
-  } else {
-    parts = compact
-      ? [textHtml, imageHtml, tableHtml]
-      : [imageHtml, textHtml, tableHtml]
-  }
-  const body = parts.filter(Boolean).join(ZWSP)
+  const media = []
+  if (imageHtml) media.push(`<div class="node-editor-media">${imageHtml}</div>`)
+  if (tableHtml) media.push(`<div class="node-editor-media">${tableHtml}</div>`)
+  const body = compact
+    ? `${blocks.join('')}${media.join('')}`
+    : `${imageHtml ? media[0] : ''}${blocks.join('')}${tableHtml ? media[media.length - 1] : ''}`
   return `${ZWSP}${body}${ZWSP}`
+}
+
+// 把一个块内的换行拆成多段，用于提交时同步段落模型。
+function splitEditorFragment(parent) {
+  const lines = ['']
+  const append = (html) => {
+    lines[lines.length - 1] += html
+  }
+  const newline = () => lines.push('')
+  for (const child of [...parent.childNodes]) {
+    if (child.nodeType === 3) {
+      append(escapeHtml(child.nodeValue))
+      continue
+    }
+    if (child.nodeType !== 1) continue
+    const tag = child.tagName.toUpperCase()
+    if (tag === 'BR') {
+      newline()
+      continue
+    }
+    if (tag === 'DIV' || tag === 'P') {
+      if (lines[lines.length - 1]) newline()
+      splitEditorFragment(child).forEach((html, index) => {
+        if (index) newline()
+        append(html)
+      })
+      continue
+    }
+    const inner = splitEditorFragment(child)
+    const attrs = [...child.attributes]
+      .map((attr) => ` ${attr.name}="${escapeAttr(attr.value)}"`)
+      .join('')
+    const open = `<${child.tagName.toLowerCase()}${attrs}>`
+    const close = `</${child.tagName.toLowerCase()}>`
+    inner.forEach((html, index) => {
+      if (index) newline()
+      if (html) append(`${open}${html}${close}`)
+    })
+  }
+  return lines
+}
+
+function splitEditorHtml(html) {
+  const holder = document.createElement('div')
+  holder.innerHTML = String(html ?? '')
+  return splitEditorFragment(holder)
 }
 
 function editorPlainText(el) {
@@ -490,6 +565,7 @@ function onEditorPointerDown(event) {
 const tableDrag = ref(null)
 
 function startTableResize(event, node, edge, index = -1) {
+  if (state.readOnly) return
   const source = findNode(node.id)?.node?.table
   tableDrag.value = {
     id: node.id,
@@ -553,7 +629,7 @@ const editorStyle = computed(() => {
   return {
     left: `${view.x + node.x * view.k}px`,
     top: `${view.y + node.y * view.k}px`,
-    minWidth: `${node.w * view.k}px`,
+    width: `${cardW(node) * view.k}px`,
     maxWidth: 'none',
     minHeight: `${node.h * view.k}px`,
     boxSizing: 'border-box',
@@ -563,12 +639,12 @@ const editorStyle = computed(() => {
     borderRadius: `${Math.max(6, radius)}px`,
     background: 'transparent',
     color: nodeTextColor(node),
-    textAlign: node.align,
+    textAlign: normalizeAlign(node.align),
     fontWeight: node.bold ? 700 : 500,
     fontStyle: node.italic ? 'italic' : 'normal',
     textDecoration: node.underline ? 'underline' : 'none',
     letterSpacing: `${node.letterSpacing * view.k}px`,
-    lineHeight: node.lineSpacing,
+    lineHeight: `${Math.round(node.fontSize * node.lineSpacing) * view.k}px`,
     border: 'none',
     boxShadow: 'none',
   }
@@ -647,13 +723,19 @@ function segmentColor(node, segment) {
   return segment.color || nodeTextColor(node)
 }
 
-function textAnchor(node) {
-  return node.align === 'left' ? 'start' : node.align === 'right' ? 'end' : 'middle'
+function lineAlignOf(node, line) {
+  return line?.align || node.align
 }
 
-function textX(node) {
-  if (node.align === 'left') return -node.w / 2 + NODE_PAD_X
-  if (node.align === 'right') return node.w / 2 - NODE_PAD_X
+function textAnchor(node, line) {
+  const align = lineAlignOf(node, line)
+  return align === 'left' ? 'start' : align === 'right' ? 'end' : 'middle'
+}
+
+function textX(node, line) {
+  const align = lineAlignOf(node, line)
+  if (align === 'left') return -node.w / 2 + NODE_PAD_X
+  if (align === 'right') return node.w / 2 - NODE_PAD_X
   return 0
 }
 
@@ -663,9 +745,10 @@ function highlightRect(node, block, item) {
     Math.round(node.fontSize * 1.45),
     Math.max(10, node.lineHeight - 1)
   )
+  const align = lineAlignOf(node, line)
   const lineLeft =
-    textX(node) -
-    (node.align === 'center' ? line.width / 2 : node.align === 'right' ? line.width : 0)
+    textX(node, line) -
+    (align === 'center' ? line.width / 2 : align === 'right' ? line.width : 0)
   const centerY =
     block.textOffsetY + (item.line - (block.lines.length - 1) / 2) * node.lineHeight
   const minY = -node.h / 2 + 1
@@ -699,6 +782,77 @@ function cancelViewAnimation() {
   }
 }
 
+function sceneTransform(next) {
+  return `translate(${next.x} ${next.y}) scale(${next.k})`
+}
+
+function paintScene(next) {
+  sceneRef.value?.setAttribute('transform', sceneTransform(next))
+}
+
+/** 手势过程中只更新外层 transform，不触发 Vue 重渲染。 */
+function applyTransientView(next) {
+  // 新的手势输入到来时取消待提交的 wheel 归位，避免中途覆盖临时 transform。
+  if (transientCommitTimer) {
+    clearTimeout(transientCommitTimer)
+    transientCommitTimer = 0
+  }
+  transientView = next
+  if (!viewTransient) {
+    viewTransient = true
+    wrap.value?.classList.add('view-gesturing')
+  }
+  paintScene(next)
+}
+
+/** 手势结束：把临时视图一次性写回响应式状态，渲染结果与临时值完全一致，不会跳变。 */
+function commitTransientView() {
+  if (transientCommitTimer) {
+    clearTimeout(transientCommitTimer)
+    transientCommitTimer = 0
+  }
+  if (!transientView) return
+  const next = transientView
+  transientView = null
+  view.x = next.x
+  view.y = next.y
+  view.k = next.k
+  nextTick(() => {
+    if (!transientView) {
+      viewTransient = false
+      wrap.value?.classList.remove('view-gesturing')
+      paintScene(view)
+    }
+  })
+}
+
+function cancelTransientView() {
+  if (transientCommitTimer) {
+    clearTimeout(transientCommitTimer)
+    transientCommitTimer = 0
+  }
+  transientView = null
+  viewTransient = false
+  wrap.value?.classList.remove('view-gesturing')
+}
+
+// 视图变化统一由 watcher 写入 transform 属性；手势期间的临时值优先，避免被渲染覆盖。
+watch(
+  () => [view.x, view.y, view.k],
+  () => {
+    if (!transientView) paintScene(view)
+  },
+  { flush: 'post' }
+)
+
+function scheduleTransientCommit(delay = 140) {
+  if (transientCommitTimer) clearTimeout(transientCommitTimer)
+  transientCommitTimer = setTimeout(() => {
+    transientCommitTimer = 0
+    commitTransientView()
+  }, delay)
+}
+
 function animateViewTo(target, duration = 260, onDone = null) {
   cancelViewAnimation()
   const start = { x: view.x, y: view.y, k: view.k }
@@ -722,18 +876,10 @@ function animateViewTo(target, duration = 260, onDone = null) {
   viewAnimation = requestAnimationFrame(step)
 }
 
-function nodeIsCentered(node) {
-  const el = wrap.value
-  if (!el || !node) return false
-  return (
-    Math.abs(view.x + node.x * view.k - el.clientWidth / 2) < 1.5 &&
-    Math.abs(view.y + node.y * view.k - el.clientHeight / 2) < 1.5
-  )
-}
-
 function focusNode(node) {
   const el = wrap.value
   if (!el || !node) return Promise.resolve()
+  commitTransientView()
   const target = {
     k: view.k,
     x: el.clientWidth / 2 - node.x * view.k,
@@ -921,10 +1067,12 @@ function pickDropSlot(px, py) {
 }
 
 function startNodeDrag(event, info) {
+  if (state.readOnly) return
   if (dragState.value?.flying) return
   const node = layout.value.byId.get(info.node.id)
   cancelLongPress()
   if (!node || node.depth === 0) return
+  commitTransientView()
   const point = scenePoint(event)
   cancelPendingRename()
   clearTapCenter()
@@ -1091,6 +1239,23 @@ const dragGhostStyle = computed(() => {
 function onNodePointerDown(event, node) {
   event.stopPropagation()
   if (event.pointerType === 'mouse' && event.button !== 0) return
+  // 双指手势进行中（或第二指已落下）时不选中、不弹菜单、不进入拖动。
+  if (pinched || pointers.size >= 2) return
+  if (state.readOnly) {
+    clearTapCenter()
+    closeNodeMenu()
+    selectedRelation.value = null
+    select(node.id)
+    // 只读下仍保留双击进编辑：第一次点击选中，第二次先解除只读再进入编辑。
+    const now = performance.now()
+    if (lastTap.id === node.id && now - lastTap.at < 320) {
+      lastTap = { id: null, at: 0 }
+      startRename(node)
+      return
+    }
+    lastTap = { id: node.id, at: now }
+    return
+  }
   clearTapCenter()
   if (renamePendingId && renamePendingId !== node.id) cancelPendingRename()
   if (cellEdit.value) commitCellEdit()
@@ -1133,25 +1298,15 @@ function onNodePointerDown(event, node) {
     pointerId: event.pointerId,
     at: performance.now(),
   }
-  // 触屏：按住 120ms 即进入拖动；鼠标保持短位移阈值，避免影响点选。
+  // 长按：无位移且达到时长 → 打开菜单并结束本次按压；有位移则转为拖动（见全局 pointermove）。
   clearTouchDragTimer()
-  if (event.pointerType !== 'mouse') {
-    touchDragTimer = setTimeout(() => {
-      touchDragTimer = 0
-      if (!longPressStart || dragState.value) return
-      const info = longPressStart
-      startNodeDrag(
-        { clientX: info.x, clientY: info.y, pointerType: 'touch', pointerId: info.pointerId },
-        info
-      )
-    }, TOUCH_DRAG_HOLD)
-  }
   longPressTimer = setTimeout(() => {
     longPressTimer = null
     nodeTap = null
     clearTapCenter()
-    if (!longPressStart || dragState.value) return
+    if (!longPressStart || dragState.value || pinched) return
     const info = longPressStart
+    longPressStart = null
     openNodeMenu(info.x, info.y, info.node)
   }, 500)
 }
@@ -1159,6 +1314,7 @@ function onNodePointerDown(event, node) {
 function onNodeContextMenu(event, node) {
   event.preventDefault()
   event.stopPropagation()
+  if (state.readOnly) return
   cancelPendingRename()
   clearTapCenter()
   cancelLongPress()
@@ -1171,6 +1327,7 @@ function onGlobalPointerMove(event) {
     resizeTableByPointer(event)
     return
   }
+  if (pinched || pointers.size >= 2) return
   if (dragState.value) {
     updateNodeDrag(event)
     return
@@ -1180,15 +1337,21 @@ function onGlobalPointerMove(event) {
   const threshold = touch ? DRAG_START_TOUCH : DRAG_START_MOUSE
   const dx = Math.abs(event.clientX - longPressStart.x)
   const dy = Math.abs(event.clientY - longPressStart.y)
-  const moved = Math.max(dx, dy)
-  const elapsed = performance.now() - (longPressStart.at || 0)
-  if (moved < threshold && (!touch || elapsed < TOUCH_DRAG_HOLD)) return
-  // 一有位移（或触屏按住满 120ms）立刻进入拖动；长按菜单会被收起。
+  if (Math.max(dx, dy) < threshold) return
+  // 位移超过阈值才转为拖动；长按菜单会被收起。
   startNodeDrag(event, longPressStart)
 }
 
 function onGlobalPointerUp(event) {
   clearTouchDragTimer()
+  // 捏合结束：吞掉所有点击/选中副作用，等所有手指离开后再复位标记。
+  if (pinched) {
+    if (pointers.size === 0) pinched = false
+    nodeTap = null
+    longPressStart = null
+    cancelLongPress()
+    return
+  }
   if (tableDrag.value) {
     tableDrag.value = null
     cancelLongPress()
@@ -1243,8 +1406,59 @@ function cancelRelation() {
 
 const menuHit = computed(() => (menu.nodeId ? findNode(menu.nodeId) : null))
 
+/**
+ * 所有 pointerdown 的统一起点（capture）：维护指针集合、判定平移/捏合。
+ * 即使节点层 stopPropagation，这里也能拿到完整的手指数量。
+ */
+function onCanvasPointerDown(event) {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  if (pointers.size === 0) {
+    gestureSelection = state.selectedId
+    pinched = false
+  }
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+  try {
+    svg.value?.setPointerCapture?.(event.pointerId)
+  } catch {
+    /* ignore */
+  }
+
+  if (pointers.size === 1) {
+    const onNode = !!event.target?.closest?.('.node')
+    if (onNode) {
+      panState = null
+    } else {
+      const base = transientView || view
+      panState = { x0: event.clientX, y0: event.clientY, vx: base.x, vy: base.y, k: base.k }
+    }
+    pinchState = null
+    isPanning.value = false
+    return
+  }
+
+  if (pointers.size === 2 && !pinched) {
+    pinched = true
+    cancelLongPress()
+    clearTouchDragTimer()
+    clearTapCenter()
+    closeNodeMenu()
+    stopAutoScroll()
+    nodeTap = null
+    backgroundTap = null
+    // 双指手势结束后不应把首指残留的点击误判成双击。
+    lastTap = { id: null, at: 0 }
+    suppressEditorBlur = false
+    if (dragState.value) endDragState()
+    // 首指可能已误选节点：回到双指落下前的选中状态。
+    if (state.selectedId !== gestureSelection) state.selectedId = gestureSelection
+    startPinch()
+  }
+}
+
 function onBackgroundPointerDown(event) {
   if (event.pointerType === 'mouse' && event.button !== 0) return
+  // 捏合中的后续手指不再执行选中/空白点击逻辑。
+  if (pinched) return
   cancelPendingRename()
   const editing = !!state.editingId || !!cellEdit.value
   // 编辑态下先不退出：拖动视图保持编辑，只有空白处点击（未拖动）才退出。
@@ -1256,17 +1470,23 @@ function onBackgroundPointerDown(event) {
   closeNodeMenu()
   selectedRelation.value = null
   if (!editing) select(null)
+}
 
-  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-  svg.value?.setPointerCapture?.(event.pointerId)
+/** 点击/双击画布空白：提交编辑并收起浮层，不新建节点、不保留选中。 */
+function exitEditingFromBlank() {
+  suppressEditorBlur = false
+  if (cellEdit.value) commitCellEdit()
+  if (state.editingId) commitEdit()
+  select(null)
+}
 
-  if (pointers.size === 1) {
-    panState = { x0: event.clientX, y0: event.clientY, vx: view.x, vy: view.y }
-    pinchState = null
-    isPanning.value = false
-  } else if (pointers.size === 2) {
-    startPinch()
-  }
+function onBackgroundDoubleClick(event) {
+  const target = event.target
+  const onBlank = target === svg.value || target?.classList?.contains('canvas-bg')
+  if (!onBlank) return
+  // 双击空白：若正在编辑先提交并收起浮层，然后统一回到只读模式。
+  if (state.editingId || cellEdit.value) exitEditingFromBlank()
+  setReadOnly(true)
 }
 
 function pinchMetrics() {
@@ -1281,13 +1501,14 @@ function pinchMetrics() {
 
 function startPinch() {
   const metrics = pinchMetrics()
+  const base = transientView || view
   pinchState = {
     dist: metrics.dist,
     mx: metrics.mx,
     my: metrics.my,
-    k: view.k,
-    x: view.x,
-    y: view.y,
+    k: base.k,
+    x: base.x,
+    y: base.y,
   }
   panState = null
   cancelViewAnimation()
@@ -1301,9 +1522,12 @@ function onPointerMove(event) {
     const metrics = pinchMetrics()
     const nextK = clamp((pinchState.k * metrics.dist) / pinchState.dist, MIN_K, MAX_K)
     const ratio = nextK / pinchState.k
-    view.k = nextK
-    view.x = metrics.mx - (pinchState.mx - pinchState.x) * ratio
-    view.y = metrics.my - (pinchState.my - pinchState.y) * ratio
+    // 只改外层 transform：不触发节点/连线的 Vue 重渲染，缩放更跟手。
+    applyTransientView({
+      k: nextK,
+      x: metrics.mx - (pinchState.mx - pinchState.x) * ratio,
+      y: metrics.my - (pinchState.my - pinchState.y) * ratio,
+    })
     return
   }
 
@@ -1315,8 +1539,11 @@ function onPointerMove(event) {
       isPanning.value = true
       cancelViewAnimation()
     }
-    view.x = panState.vx + dx
-    view.y = panState.vy + dy
+    applyTransientView({
+      k: panState.k || view.k,
+      x: panState.vx + dx,
+      y: panState.vy + dy,
+    })
   }
 }
 
@@ -1339,10 +1566,7 @@ function onPointerUp(event) {
     const isTap = !moved && event.type !== 'pointercancel'
     backgroundTap = null
     if (isTap) {
-      suppressEditorBlur = false
-      if (cellEdit.value) commitCellEdit()
-      if (state.editingId) commitEdit()
-      select(null)
+      exitEditingFromBlank()
     } else {
       const focusTarget = cellInputRef.value || editorRef.value
       // 拖动结束后恢复编辑焦点，等 blur 事件过去再解除保护。
@@ -1359,11 +1583,15 @@ function onPointerUp(event) {
   } catch {
     /* ignore */
   }
-  if (pointers.size < 2) pinchState = null
+  if (pointers.size < 2) {
+    pinchState = null
+    if (pinched) commitTransientView()
+  }
   resetPanFromRemaining()
   if (pointers.size === 0) {
     isPanning.value = false
     panState = null
+    if (!pinched) commitTransientView()
   }
 }
 
@@ -1372,10 +1600,19 @@ function onWheel(event) {
   const px = event.clientX - rect.left
   const py = event.clientY - rect.top
   const factor = Math.exp(-event.deltaY * 0.0016)
-  applyZoomAt(px, py, factor)
+  const base = transientView || view
+  const nextK = clamp(base.k * factor, MIN_K, MAX_K)
+  const ratio = nextK / base.k
+  applyTransientView({
+    k: nextK,
+    x: px - (px - base.x) * ratio,
+    y: py - (py - base.y) * ratio,
+  })
+  scheduleTransientCommit(160)
 }
 
 function applyZoomAt(px, py, factor) {
+  commitTransientView()
   cancelViewAnimation()
   const nextK = clamp(view.k * factor, MIN_K, MAX_K)
   const ratio = nextK / view.k
@@ -1397,6 +1634,7 @@ function zoomOut() {
 function fitView() {
   const el = wrap.value
   if (!el) return
+  commitTransientView()
   cancelViewAnimation()
   const { minX, minY, maxX, maxY } = layout.value.bounds
   const padding = 72
@@ -1412,11 +1650,22 @@ function fitView() {
   view.y = el.clientHeight / 2 - ((minY + maxY) / 2) * k
 }
 
+watch(() => state.doc?.id, () => mapHidden.clear())
+
 function onToggle(event, node) {
   event.stopPropagation()
   cancelPendingRename()
   select(node.id)
-  toggleCollapse(node.id)
+  if (mapHidden.has(node.id)) {
+    mapHidden.delete(node.id)
+    return
+  }
+  // 大纲/工具栏写入的折叠状态仍按原逻辑展开。
+  if (node.collapsed) {
+    toggleCollapse(node.id)
+    return
+  }
+  mapHidden.add(node.id)
 }
 
 function cancelPendingRename() {
@@ -1426,6 +1675,8 @@ function cancelPendingRename() {
 
 async function startRename(node) {
   if (!node) return
+  // 只读下双击节点先解除只读，再进入该节点编辑。
+  if (state.readOnly) setReadOnly(false)
   const id = node.id
   if (state.editingId === id || renamePendingId === id) return
   if (state.editingId) commitEdit()
@@ -1436,32 +1687,71 @@ async function startRename(node) {
   await nextTick()
   const record = layout.value.byId.get(id) || node
   await focusNode(record)
-  if (token !== renameToken || state.selectedId !== id || !nodeIsCentered(record)) return
+  // 只校验这次重命名请求是否仍然有效；即使居中动画被手势打断，也照常进入编辑。
+  if (token !== renameToken || state.selectedId !== id) return
   renamePendingId = null
   beginEdit(id)
 }
 
-function syncEditorHtml() {
+function paragraphBlockOf(target) {
+  const element = target?.nodeType === 1 ? target : target?.parentElement
+  return element?.closest?.('.node-editor-paragraph') || null
+}
+
+function paragraphBlocks() {
   const el = editorRef.value
-  if (!el) {
-    draftHtml.value = ''
-    return
-  }
-  const clone = el.cloneNode(true)
-  // 提交时把行内媒体还原成占位标记，让媒体位置随富文本一起保存。
-  clone.querySelectorAll(INLINE_MEDIA_SELECTOR).forEach((item) => {
-    const marker = clone.ownerDocument.createElement('span')
-    marker.setAttribute('data-inline-media', item.getAttribute('data-inline-media') || '')
-    marker.setAttribute('contenteditable', 'false')
-    item.replaceWith(marker)
+  if (!el) return []
+  return [...el.querySelectorAll(':scope > .node-editor-paragraph')]
+}
+
+function collectEditorParagraphs() {
+  const el = editorRef.value
+  if (!el) return []
+  const blocks = paragraphBlocks()
+  const result = []
+  blocks.forEach((block) => {
+    const align = normalizeAlign(block.style.textAlign)
+    const clone = block.cloneNode(true)
+    clone.querySelectorAll(INLINE_MEDIA_SELECTOR).forEach((item) => item.remove())
+    const html = clone.innerHTML.replace(/\u200b/g, '')
+    const lines = splitEditorHtml(html)
+    while (
+      lines.length > 1 &&
+      !richToPlain(lines[lines.length - 1]).trim() &&
+      !lines[lines.length - 1].includes('data-inline-media')
+    ) {
+      lines.pop()
+    }
+    lines.forEach((line) => {
+      const text = richToPlain(line).replace(/[\r\n]+$/, '')
+      result.push({
+        text,
+        align,
+        html: htmlHasFormatting(line) ? line : '',
+      })
+    })
   })
-  draftHtml.value = clone.innerHTML.replace(/\u200b/g, '')
+  if (!result.length) result.push({ text: '', align: 'center', html: '' })
+  return result
+}
+
+function syncEditorModel() {
+  const id = state.editingId
+  if (!id) return []
+  const paragraphs = collectEditorParagraphs()
+  setNodeParagraphsLive(id, paragraphs)
+  return paragraphs
 }
 
 function commitEdit() {
   if (!state.editingId) return
-  syncEditorHtml()
-  setRich(state.editingId, draftHtml.value)
+  const paragraphs = collectEditorParagraphs()
+  setNodeParagraphs(state.editingId, paragraphs)
+}
+
+function applyParagraphAlignToDom(index, value) {
+  const block = paragraphBlocks()[index]
+  if (block) block.style.textAlign = value
 }
 
 function onEditorBlur() {
@@ -1478,8 +1768,7 @@ function cancelEditing() {
   cancelEdit()
 }
 
-function onEditorInput(event) {
-  draftHtml.value = event.target.innerHTML
+function onEditorInput() {
   captureEditorSelection()
   measureEditorBox()
 }
@@ -1496,6 +1785,13 @@ function measureEditorBox() {
   }
 }
 
+function caretParagraphIndex(range) {
+  if (!range) return 0
+  const blocks = paragraphBlocks()
+  const index = blocks.indexOf(paragraphBlockOf(range.startContainer))
+  return index < 0 ? 0 : index
+}
+
 function captureEditorSelection() {
   const id = state.editingId
   const el = editorRef.value
@@ -1504,19 +1800,170 @@ function captureEditorSelection() {
   if (!selection || !selection.rangeCount) return
   const range = selection.getRangeAt(0)
   if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) return
-  const prefix = document.createRange()
-  prefix.selectNodeContents(el)
-  prefix.setEnd(range.startContainer, range.startOffset)
-  const start = prefix.toString().length
-  const end = start + range.toString().length
+  activeEditorLine.value = caretParagraphIndex(range)
+  const blocks = paragraphBlocks()
+  const block = paragraphBlockOf(range.startContainer)
+  const blockIndex = blocks.indexOf(block)
+  let start = 0
+  for (let index = 0; index < blockIndex; index += 1) {
+    start += editorPlainText(blocks[index]).length + 1
+  }
+  if (block) {
+    const prefix = document.createRange()
+    prefix.selectNodeContents(block)
+    prefix.setEnd(range.startContainer, range.startOffset)
+    start += prefix.toString().replace(/\u200b/g, '').length
+  }
+  const end = start + range.toString().replace(/\u200b/g, '').length
   editorSelection.id = id
   editorSelection.start = Math.min(start, end)
   editorSelection.end = Math.max(start, end)
 }
 
+function createParagraphBlock(align, html) {
+  const block = document.createElement('div')
+  block.className = 'node-editor-paragraph'
+  block.setAttribute('contenteditable', 'true')
+  block.style.textAlign = normalizeAlign(align)
+  block.innerHTML = html || '<br>'
+  return block
+}
+
+function placeCaret(block, atStart = true) {
+  if (!block) return
+  const range = document.createRange()
+  range.selectNodeContents(block)
+  range.collapse(atStart)
+  const selection = window.getSelection()
+  selection.removeAllRanges()
+  selection.addRange(range)
+}
+
+function placeCaretAtTextOffset(block, offset) {
+  if (!block) return
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT)
+  let remain = Math.max(0, offset)
+  let target = null
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    const length = node.nodeValue?.length || 0
+    if (remain <= length) {
+      target = { node, offset: remain }
+      break
+    }
+    remain -= length
+  }
+  const range = document.createRange()
+  if (target) range.setStart(target.node, target.offset)
+  else {
+    range.selectNodeContents(block)
+    range.collapse(false)
+  }
+  range.collapse(true)
+  const selection = window.getSelection()
+  selection.removeAllRanges()
+  selection.addRange(range)
+}
+
+function caretAtBlockStart(block, range) {
+  if (!block || !range) return false
+  const prefix = document.createRange()
+  prefix.selectNodeContents(block)
+  prefix.setEnd(range.startContainer, range.startOffset)
+  return !prefix.toString().replace(/\u200b/g, '').length
+}
+
+/** 回车在当前段落处拆分，新段落继承当前对齐。 */
+function splitParagraphAtCaret() {
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount) return
+  const range = selection.getRangeAt(0)
+  const block = paragraphBlockOf(range.startContainer)
+  if (!block) return
+  const afterRange = document.createRange()
+  afterRange.selectNodeContents(block)
+  afterRange.setStart(range.endContainer, range.endOffset)
+  const holder = document.createElement('div')
+  holder.appendChild(afterRange.extractContents())
+  const next = createParagraphBlock(block.style.textAlign, holder.innerHTML)
+  block.after(next)
+  if (!block.innerHTML.replace(/\u200b/g, '')) block.innerHTML = '<br>'
+  placeCaret(next, true)
+  captureEditorSelection()
+  measureEditorBox()
+  syncEditorModel()
+}
+
+/** 段首退格并入上一段。 */
+function mergeParagraphBackward() {
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount) return false
+  const range = selection.getRangeAt(0)
+  if (!range.collapsed) return false
+  const block = paragraphBlockOf(range.startContainer)
+  if (!block || !caretAtBlockStart(block, range)) return false
+  const previous = block.previousElementSibling
+  if (!previous?.classList?.contains('node-editor-paragraph')) return false
+  const offset = editorPlainText(previous).length
+  const tail = block.innerHTML.replace(/^(<br\s*\/?>)+/i, '')
+  previous.innerHTML = `${previous.innerHTML.replace(/(<br\s*\/?>)+$/i, '')}${tail}`
+  block.remove()
+  placeCaretAtTextOffset(previous, offset)
+  captureEditorSelection()
+  measureEditorBox()
+  syncEditorModel()
+  return true
+}
+
+/** 粘贴多行文本时自动拆成多个段落，第一行留在当前段落。 */
+function onEditorPaste(event) {
+  const text = event.clipboardData?.getData('text/plain') || ''
+  if (!/[\r\n]/.test(text)) return
+  event.preventDefault()
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount) return
+  const range = selection.getRangeAt(0)
+  const block = paragraphBlockOf(range.startContainer)
+  if (!block) {
+    document.execCommand('insertText', false, text)
+    return
+  }
+  const afterRange = document.createRange()
+  afterRange.selectNodeContents(block)
+  afterRange.setStart(range.endContainer, range.endOffset)
+  const afterHolder = document.createElement('div')
+  afterHolder.appendChild(afterRange.extractContents())
+  if (!block.textContent?.replace(/\u200b/g, '').trim() && !block.querySelector(INLINE_MEDIA_SELECTOR)) {
+    block.innerHTML = ''
+  }
+  block.innerHTML += escapeHtml(lines[0])
+  const align = block.style.textAlign
+  let last = block
+  for (let index = 1; index < lines.length; index += 1) {
+    const tail = index === lines.length - 1 ? afterHolder.innerHTML : ''
+    const next = createParagraphBlock(align, escapeHtml(lines[index]) + tail)
+    last.after(next)
+    last = next
+  }
+  placeCaretAtTextOffset(last, lines[lines.length - 1].length)
+  captureEditorSelection()
+  measureEditorBox()
+  syncEditorModel()
+}
+
 function onEditorKeyDown(event) {
   if (event.isComposing || event.keyCode === 229) return
   const nodeId = state.editingId
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    splitParagraphAtCaret()
+    return
+  }
+  if (event.key === 'Backspace' && mergeParagraphBackward()) {
+    event.preventDefault()
+    return
+  }
   if (nodeId && (event.key === 'Backspace' || event.key === 'Delete')) {
     const el = event.currentTarget
     const media =
@@ -1534,10 +1981,7 @@ function onEditorKeyDown(event) {
       return
     }
   }
-  if (event.key === 'Enter' && !event.shiftKey) {
-    event.preventDefault()
-    commitEdit()
-  } else if (event.key === 'Escape') {
+  if (event.key === 'Escape') {
     event.preventDefault()
     cancelEditing()
   }
@@ -1550,8 +1994,14 @@ function applyFormat({ type, value }) {
   if (type === 'align') {
     if (cellEdit.value) {
       setTableCellAlign(cellEdit.value.row, cellEdit.value.col, value, cellEdit.value.nodeId)
+    } else if (state.editingId) {
+      // 编辑态：对齐只作用于光标所在段落。
+      const index = activeEditorLine.value
+      setParagraphAlign(index, value, state.editingId)
+      applyParagraphAlignToDom(index, value)
     } else {
-      updateNodeStyle({ align: value })
+      // 非编辑态没有光标段落，按 Word 习惯作用于该节点全部段落。
+      setNodeAlignAll(value)
     }
     return
   }
@@ -1582,7 +2032,7 @@ function applyFormat({ type, value }) {
       document.execCommand('styleWithCSS', false, true)
       document.execCommand('foreColor', false, value)
     }
-    syncEditorHtml()
+    syncEditorModel()
     el.focus()
     return
   }
@@ -1595,6 +2045,10 @@ function applyFormat({ type, value }) {
 }
 
 function onKeyDown(event) {
+  if (state.readOnly) {
+    if (event.key === 'Escape') cancelEdit()
+    return
+  }
   const active = document.activeElement
   const tag = active?.tagName
   if (
@@ -1659,28 +2113,42 @@ watch(
   () => state.editingId,
   async (id) => {
     if (!id) {
-      draftHtml.value = ''
       editorBox.value = { w: 0, h: 0 }
       return
     }
     const node = findNode(id)?.node
     if (!node) return
+    activeEditorLine.value = 0
     const record = layout.value.byId.get(id)
-    draftHtml.value = buildEditorHtml(node, record)
     await nextTick()
     const el = editorRef.value
     if (!el) return
     if (record) await focusNode(record)
     if (state.editingId !== id) return
-    el.innerHTML = draftHtml.value
+    el.innerHTML = buildEditorHtml(node, record)
     el.focus()
-    const range = document.createRange()
-    range.selectNodeContents(el)
-    range.collapse(false)
-    const selection = window.getSelection()
-    selection.removeAllRanges()
-    selection.addRange(range)
+    const blocks = paragraphBlocks()
+    const last = blocks[blocks.length - 1]
+    if (last) placeCaret(last, false)
+    captureEditorSelection()
     requestAnimationFrame(measureEditorBox)
+  }
+)
+
+// 对齐调整后只同步段落实时样式，不重建 DOM，避免光标和输入法状态丢失。
+watch(
+  () =>
+    `${state.editingId || ''}|${(editingNode.value?.paragraphs || [])
+      .map((paragraph) => paragraph.align)
+      .join(',')}`,
+  () => {
+    if (!state.editingId) return
+    nextTick(() => {
+      const paragraphs = editingNode.value?.paragraphs || []
+      paragraphBlocks().forEach((block, index) => {
+        block.style.textAlign = normalizeAlign(paragraphs[index]?.align)
+      })
+    })
   }
 )
 
@@ -1691,6 +2159,7 @@ onMounted(() => {
   window.addEventListener('pointermove', onGlobalPointerMove)
   window.addEventListener('pointerup', onGlobalPointerUp)
   window.addEventListener('pointercancel', onGlobalPointerUp)
+  paintScene(view)
   requestAnimationFrame(() => fitView())
 })
 
@@ -1703,6 +2172,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointercancel', onGlobalPointerUp)
   cancelLongPress()
   cancelViewAnimation()
+  cancelTransientView()
   stopAutoScroll()
   clearTouchDragTimer()
   if (flyTimer) clearTimeout(flyTimer)
@@ -1723,10 +2193,12 @@ defineExpose({ fitView, zoomIn, zoomOut })
       ref="svg"
       class="mind-svg"
       :class="{ panning: isPanning, dragging: !!dragState && !dragState.flying }"
+      @pointerdown.capture="onCanvasPointerDown"
       @pointerdown="onBackgroundPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
+      @dblclick="onBackgroundDoubleClick"
       @wheel.prevent="onWheel"
       @contextmenu.prevent
     >
@@ -1758,7 +2230,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
 
       <rect class="canvas-bg" width="100%" height="100%" :fill="backgroundFill" />
 
-      <g :transform="`translate(${view.x} ${view.y}) scale(${view.k})`">
+      <g ref="sceneRef">
         <path
           v-for="edge in layout.edges"
           :key="edge.id"
@@ -1867,9 +2339,9 @@ defineExpose({ fitView, zoomIn, zoomOut })
               v-for="(line, lineIndex) in block.lines"
               :key="`line-${blockIndex}-${lineIndex}`"
               :opacity="state.editingId === node.id ? 0 : 1"
-              :x="textX(node)"
+              :x="textX(node, line)"
               :y="block.textOffsetY + (lineIndex - (block.lines.length - 1) / 2) * node.lineHeight"
-              :text-anchor="textAnchor(node)"
+              :text-anchor="textAnchor(node, line)"
               dominant-baseline="central"
               :font-size="node.fontSize"
               :letter-spacing="node.letterSpacing"
@@ -2011,16 +2483,13 @@ defineExpose({ fitView, zoomIn, zoomOut })
               :stroke="node.depth === 0 ? 'var(--primary)' : branchColor(node)"
               stroke-width="1.4"
             />
-            <text
-              y="0.5"
-              text-anchor="middle"
-              dominant-baseline="central"
-              font-size="11"
-              font-weight="700"
-              :fill="node.depth === 0 ? 'var(--primary)' : branchColor(node)"
-            >
-              {{ node.collapsed ? '+' : '−' }}
-            </text>
+            <path
+              :d="node.collapsed ? 'M-4 0h8M0 -4v8' : 'M-4 0h8'"
+              fill="none"
+              :stroke="node.depth === 0 ? 'var(--primary)' : branchColor(node)"
+              stroke-width="1.6"
+              stroke-linecap="round"
+            />
           </g>
         </g>
 
@@ -2120,7 +2589,12 @@ defineExpose({ fitView, zoomIn, zoomOut })
       </g>
     </svg>
 
-    <FormatBar v-if="selectedNode" :node="selectedNode" :align="activeCellAlign()" @apply="applyFormat" />
+    <FormatBar
+      v-if="selectedNode && !state.readOnly"
+      :node="selectedNode"
+      :align="formatBarAlign"
+      @apply="applyFormat"
+    />
 
     <div v-if="relationFrom" class="relation-hint">
       <span>选择目标节点以创建关联线</span>
@@ -2144,6 +2618,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
         spellcheck="false"
         @input="onEditorInput"
         @keydown="onEditorKeyDown"
+        @paste="onEditorPaste"
         @keyup="captureEditorSelection"
         @pointerdown="onEditorPointerDown"
         @pointerup="captureEditorSelection"
@@ -2176,7 +2651,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
         </svg>
         复制
       </button>
-      <button class="node-menu-item" :disabled="!menuHit?.parent" @click="cutNode">
+      <button class="node-menu-item" :disabled="state.readOnly || !menuHit?.parent" @click="cutNode">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="6.5" cy="18" r="2.6" />
           <circle cx="17.5" cy="18" r="2.6" />
@@ -2184,14 +2659,14 @@ defineExpose({ fitView, zoomIn, zoomOut })
         </svg>
         剪切
       </button>
-      <button class="node-menu-item" :disabled="!hasClipboard()" @click="pasteNode">
+      <button class="node-menu-item" :disabled="state.readOnly || !hasClipboard()" @click="pasteNode">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <rect x="5" y="4.5" width="14" height="16" rx="2.5" />
           <path d="M9 4.5V3h6v1.5M9 10h6M9 14h6M9 18h4" />
         </svg>
         粘贴
       </button>
-      <button class="node-menu-item" @click="startRelation">
+      <button class="node-menu-item" :disabled="state.readOnly" @click="startRelation">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="6" cy="18" r="2.3" />
           <circle cx="18" cy="6" r="2.3" />
@@ -2200,7 +2675,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
         关联线
       </button>
       <div class="node-menu-sep"></div>
-      <button class="node-menu-item danger" :disabled="!menuHit?.parent" @click="deleteNode">
+      <button class="node-menu-item danger" :disabled="state.readOnly || !menuHit?.parent" @click="deleteNode">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 7h16M9.5 7V5h5v2M18 7l-.9 12.5h-10L6 7" />
           <path d="M10 10.5v6M14 10.5v6" />

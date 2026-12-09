@@ -166,6 +166,7 @@ function closeMore() {
 }
 
 function toggleMore() {
+  if (state.readOnly) return
   moreOpen.value = !moreOpen.value
   if (!moreOpen.value) linkEditing.value = false
 }
@@ -181,6 +182,17 @@ watch(moreOpen, (open) => {
   if (open) document.addEventListener('pointerdown', onDocPointerDown, true)
   else document.removeEventListener('pointerdown', onDocPointerDown, true)
 })
+
+// 切到只读时收起所有编辑类浮层。
+watch(
+  () => state.readOnly,
+  (readOnly) => {
+    if (!readOnly) return
+    closeMore()
+    tablePickerOpen.value = false
+    adjustOpen.value = false
+  }
+)
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocPointerDown, true)
@@ -290,7 +302,13 @@ function removeLink() {
     </div>
 
     <div class="bottom-toolbar" role="toolbar" aria-label="节点操作">
-      <button class="tool-btn" title="新增分支" aria-label="新增分支" @click="addChild()">
+      <button
+        class="tool-btn"
+        title="新增分支"
+        aria-label="新增分支"
+        :disabled="state.readOnly"
+        @click="addChild()"
+      >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2.5" y="8.5" width="7" height="7" rx="2" />
           <path d="M9.5 12h4.2M13.7 12l4.3-4.6M13.7 12l4.3 4.6" />
@@ -303,7 +321,7 @@ function removeLink() {
         class="tool-btn"
         title="新增同类节点"
         aria-label="新增同类节点"
-        :disabled="!canSibling"
+        :disabled="state.readOnly || !canSibling"
         @click="addSibling()"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -317,7 +335,7 @@ function removeLink() {
         class="tool-btn"
         title="节点内换行"
         aria-label="节点内换行"
-        :disabled="!selected"
+        :disabled="state.readOnly || !selected"
         @pointerdown.prevent="insertLineBreak"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -332,7 +350,7 @@ function removeLink() {
         :title="highlighted ? '取消荧光标记' : '荧光标记'"
         :aria-label="highlighted ? '取消荧光标记' : '荧光标记'"
         :aria-pressed="highlighted"
-        :disabled="!selected"
+        :disabled="state.readOnly || !selected"
         @pointerdown.prevent="captureLiveSelection"
         @click="toggleHighlight"
       >
@@ -347,7 +365,7 @@ function removeLink() {
         class="tool-btn tool-char-btn"
         title="调整图片或表格"
         aria-label="调整图片或表格"
-        :disabled="!canAdjust"
+        :disabled="state.readOnly || !canAdjust"
         @click="adjustOpen = true"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -372,7 +390,13 @@ function removeLink() {
         </svg>
       </button>
 
-      <button class="tool-btn" title="居中显示" aria-label="居中显示" @click="$emit('fit')">
+      <button
+        class="tool-btn"
+        title="居中显示"
+        aria-label="居中显示"
+        :disabled="state.readOnly"
+        @click="$emit('fit')"
+      >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M8 3.5H5.5a2 2 0 0 0-2 2V8M16 3.5h2.5a2 2 0 0 1 2 2V8M8 20.5H5.5a2 2 0 0 1-2-2V16M16 20.5h2.5a2 2 0 0 0 2-2V16" />
           <circle cx="12" cy="12" r="2.2" />
@@ -385,6 +409,7 @@ function removeLink() {
         :class="{ active: moreOpen }"
         title="更多"
         aria-label="更多"
+        :disabled="state.readOnly"
         @click="toggleMore"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">

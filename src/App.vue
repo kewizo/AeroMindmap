@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watchEffect } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
+import { StatusBar, Style } from '@capacitor/status-bar'
 import TopBar from './components/TopBar.vue'
 import HomeView from './components/HomeView.vue'
 import MindCanvas from './components/MindCanvas.vue'
@@ -38,10 +39,32 @@ const appearance = computed(() => {
   return systemDark.value ? 'dark' : 'light'
 })
 
+const STATUS_BAR_LIGHT = '#F3F5FA'
+const STATUS_BAR_DARK = '#0F1320'
+
+async function applyNativeSystemBars(dark) {
+  if (!Capacitor.isNativePlatform()) return
+  try {
+    await StatusBar.setOverlaysWebView({ overlay: true })
+    if (Capacitor.getPlatform() === 'android') {
+      // Android 15 强制沉浸式（edge-to-edge）时该颜色可能被忽略，
+      // 实际状态栏背景由顶部栏/首页画布延伸到安全区，图标亮暗仍由 setStyle 控制。
+      await StatusBar.setBackgroundColor({ color: dark ? STATUS_BAR_DARK : STATUS_BAR_LIGHT })
+    }
+    await StatusBar.setStyle({ style: dark ? Style.Light : Style.Dark })
+  } catch {
+    /* 状态栏插件不可用时保持系统默认行为 */
+  }
+}
+
 watchEffect(() => {
   if (typeof document === 'undefined') return
+  const dark = appearance.value === 'dark'
   document.documentElement.dataset.appearance = appearance.value
   document.documentElement.style.colorScheme = appearance.value
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) meta.setAttribute('content', dark ? STATUS_BAR_DARK : STATUS_BAR_LIGHT)
+  applyNativeSystemBars(dark)
 })
 
 function closeOverlay() {
@@ -61,6 +84,8 @@ function closeOverlay() {
 }
 
 onMounted(async () => {
+  // 部分 Android WebView 在 setup 阶段桥接尚未就绪，挂载后再同步一次系统栏样式。
+  applyNativeSystemBars(appearance.value === 'dark')
   if (!Capacitor.isNativePlatform()) return
   try {
     backListener = await CapacitorApp.addListener('backButton', () => {
@@ -96,17 +121,17 @@ onBeforeUnmount(() => {
     />
 
     <template v-else>
-      <TopBar
-        @back="goHome"
-        @open-settings="showSettings = true"
-        @open-export="showExport = true"
-      />
+      <TopBar @back="goHome" @open-settings="showSettings = true" />
       <MindCanvas v-if="state.editorMode === 'map'" ref="canvasRef" />
       <OutlineView v-else />
       <BottomToolbar v-if="state.editorMode === 'map'" @fit="canvasRef && canvasRef.fitView()" />
     </template>
 
-    <SettingsSheet v-if="showSettings" @close="showSettings = false" />
+    <SettingsSheet
+      v-if="showSettings"
+      @close="showSettings = false"
+      @export="showSettings = false; showExport = true"
+    />
     <ExportSheet v-if="showExport" @close="showExport = false" />
     <ShareSheet v-if="showShare" @close="showShare = false" />
   </div>

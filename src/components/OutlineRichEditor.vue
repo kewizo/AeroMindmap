@@ -17,10 +17,10 @@ import {
 const props = defineProps({
   node: { type: Object, required: true },
   depth: { type: Number, default: 0 },
+  readonly: { type: Boolean, default: false },
 })
 const emit = defineEmits(['focus', 'enter', 'tab', 'remove-empty'])
 
-const ZWSP = '\u200b'
 const INLINE_MEDIA_SELECTOR = '[data-inline-media]'
 const CELL_LINE = 14
 
@@ -36,6 +36,8 @@ let skipStructureRefresh = false
 let refreshAfterDrag = false
 let selfUpdate = false
 let resizeObserver = null
+// 输入法组合输入期间不重建 DOM，避免换行/刷新导致光标跳行。
+let composing = false
 
 const editorStyle = computed(() => {
   const style = props.node.style || {}
@@ -47,7 +49,7 @@ const editorStyle = computed(() => {
     fontStyle: style.italic ? 'italic' : 'normal',
     textDecoration: style.underline ? 'underline' : 'none',
     color: style.color || '',
-    // 大纲保持统一的左对齐排版，节点 align 只作用于画布。
+    // 具体行对齐由每个 .outline-line 的 text-align 控制，缺省仍为左对齐。
     textAlign: 'left',
   }
 })
@@ -133,31 +135,116 @@ function inlineTableHtml(node, avail) {
   return `<span class="inline-media inline-media-table outline-inline-table" data-inline-media="table" data-node-id="${escapeHtml(node.id)}" contenteditable="false"><table style="width:${totalW}px;height:${totalH}px"><tbody>${rows}</tbody></table>${handles}</span>`
 }
 
+function lineAlignAt(node, index) {
+  // 大纲统一左对齐，不读取导图的逐行对齐，避免大纲操作影响导图排版。
+  return 'left'
+}
+
+function inlineOpenTag(element) {
+  const style = element.getAttribute('style')
+  const name = element.tagName.toLowerCase()
+  return `<${name}${style ? ` style="${escapeHtml(style)}"` : ''}>`
+}
+
+/**
+ * 递归按 <br>/div/p 拆行，并把被拆开的行内格式重新包好。
+ * 返回的每段 HTML 对应一行，供逐行 text-align 使用。
+ */
+function splitFragment(parent) {
+  const lines = ['']
+  const append = (html) => {
+    lines[lines.length - 1] += html
+  }
+  const newline = () => {
+    lines.push('')
+  }
+  for (const child of [...parent.childNodes]) {
+    if (child.nodeType === 3) {
+      append(escapeHtml(child.nodeValue))
+      continue
+    }
+    if (child.nodeType !== 1) continue
+    const tag = child.tagName.toUpperCase()
+    if (tag === 'BR') {
+      newline()
+      continue
+    }
+    if (tag === 'DIV' || tag === 'P') {
+      if (lines[lines.length - 1]) newline()
+      splitFragment(child).forEach((html, index) => {
+        if (index) newline()
+        append(html)
+      })
+      continue
+    }
+    const inner = splitFragment(child)
+    const open = inlineOpenTag(child)
+    const close = `</${child.tagName.toLowerCase()}>`
+    inner.forEach((html, index) => {
+      if (index) newline()
+      if (html) append(`${open}${html}${close}`)
+    })
+  }
+  return lines
+}
+
+/**
+ * 把富文本按行拆开；顶层与嵌套的 <br>、编辑器产生的 div/p 都视为换行。
+ * 这样每一行都能独立设置 text-align，且不会改动导图侧的排版测量。
+ */
+function splitHtmlLines(html) {
+  const container = document.createElement('div')
+  container.innerHTML = String(html ?? '')
+  return splitFragment(container)
+}
+
+function wrapLineDivs(node, html, startLine = 0) {
+  const lines = splitHtmlLines(html)
+  return lines
+    .map((line, index) => {
+      const lineIndex = startLine + index
+      return `<div class="outline-line" data-line="${lineIndex}" style="text-align:${lineAlignAt(
+        node,
+        lineIndex
+      )}">${line || '<br>'}</div>`
+    })
+    .join('')
+}
+
+function buildTextHtml(node) {
+  if (node.rich && String(node.text || '').trim()) return node.rich
+  return escapeHtml(node.text || '').replace(/\n/g, '<br>')
+}
+
 function buildHtml(node, avail) {
-  const textHtml =
-    node.rich && String(node.text || '').trim()
-      ? node.rich
-      : escapeHtml(node.text || '').replace(/\n/g, '<br>')
   const imageHtml = inlineImageHtml(node, avail)
   const tableHtml = inlineTableHtml(node, avail)
-  if (!imageHtml && !tableHtml) return textHtml
+  const textHtml = buildTextHtml(node)
+  if (!imageHtml && !tableHtml) return wrapLineDivs(node, textHtml)
+
   const parsed = node.rich && node.rich.includes('data-inline-media') ? splitRichMedia(node.rich) : []
   const hasMarkers = parsed.some((block) => block.type === 'media')
-  let parts
+  const parts = []
   if (hasMarkers) {
     const kinds = new Set(parsed.filter((block) => block.type === 'media').map((block) => block.media))
-    parts = parsed.map((block) => {
-      if (block.type === 'text') return block.html
-      if (block.media === 'image') return imageHtml
-      if (block.media === 'table') return tableHtml
-      return ''
-    })
+    let lineCursor = 0
+    for (const block of parsed) {
+      if (block.type === 'text') {
+        const html = wrapLineDivs(node, block.html, lineCursor)
+        lineCursor += splitHtmlLines(block.html).length
+        if (html) parts.push(html)
+      } else if (block.media === 'image') {
+        parts.push(imageHtml)
+      } else if (block.media === 'table') {
+        parts.push(tableHtml)
+      }
+    }
     if (node.image && !kinds.has('image')) parts.push(imageHtml)
     if (node.table && !kinds.has('table')) parts.push(tableHtml)
   } else {
-    parts = [textHtml, imageHtml, tableHtml]
+    parts.push(wrapLineDivs(node, textHtml), imageHtml, tableHtml)
   }
-  return `${ZWSP}${parts.filter(Boolean).join(ZWSP)}${ZWSP}`
+  return parts.filter(Boolean).join('')
 }
 
 function focusEditorAtEnd() {
@@ -179,7 +266,7 @@ function availableWidth() {
 
 function refresh(force = false) {
   const el = editorRef.value
-  if (!el) return
+  if (!el || composing) return
   if (!force && document.activeElement === el) return
   const hadFocus = document.activeElement === el
   el.innerHTML = buildHtml(currentModel(), availableWidth())
@@ -209,6 +296,7 @@ function syncRich() {
 function onFocus() {
   select(props.node.id)
   emit('focus')
+  if (props.readonly) return
   if (focused) return
   focused = true
   pushHistory()
@@ -216,7 +304,7 @@ function onFocus() {
 
 function onBlur() {
   focused = false
-  if (cell.value) return
+  if (props.readonly || cell.value) return
   const model = currentModel()
   if (!String(model.text || '').trim() && !model.image && !model.table) {
     setNodeTextLive(model.id, '未命名主题')
@@ -227,7 +315,17 @@ function onBlur() {
 }
 
 function onInput() {
+  if (props.readonly || composing) return
   syncRich()
+}
+
+function onCompositionStart() {
+  composing = true
+}
+
+function onCompositionEnd() {
+  composing = false
+  if (!props.readonly) syncRich()
 }
 
 function editorPlainText(el) {
@@ -331,6 +429,7 @@ function removeAllMedia() {
 }
 
 function onKeyDown(event) {
+  if (props.readonly) return
   if (event.isComposing || event.keyCode === 229) return
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
@@ -374,6 +473,7 @@ function onKeyDown(event) {
 }
 
 function onPointerDown(event) {
+  if (props.readonly) return
   const target = event.target
   if (!(target instanceof Element)) return
   if (!editorRef.value?.contains(target)) return
@@ -590,6 +690,19 @@ function onTableDragEnd() {
   })
 }
 
+// 对齐变化时只更新行内样式，避免整段重建导致光标/输入法状态丢失。
+function applyLineAlignDom() {
+  const el = editorRef.value
+  if (!el) return
+  const model = currentModel()
+  el.querySelectorAll('.outline-line').forEach((item) => {
+    const index = Number(item.dataset.line)
+    item.style.textAlign = lineAlignAt(model, Number.isFinite(index) ? index : 0)
+  })
+}
+
+// 大纲固定左对齐，不再监听导图的段落对齐。
+
 watch(structureKey, () => {
   if (dragging) return
   if (skipStructureRefresh) {
@@ -603,7 +716,7 @@ watch(structureKey, () => {
 watch(
   () => `${props.node.text || ''}\u0000${props.node.rich || ''}`,
   () => {
-    if (dragging || selfUpdate) return
+    if (dragging || selfUpdate || composing) return
     refresh(true)
   }
 )
@@ -614,6 +727,7 @@ onMounted(() => {
     if (typeof ResizeObserver === 'undefined' || !wrapRef.value) return
     let lastWidth = Math.round(wrapRef.value.clientWidth || 0)
     resizeObserver = new ResizeObserver(() => {
+      if (composing) return
       const width = Math.round(wrapRef.value?.clientWidth || 0)
       if (!width || width === lastWidth) return
       lastWidth = width
@@ -643,12 +757,14 @@ onBeforeUnmount(() => {
       ref="editorRef"
       class="outline-rich-editor"
       :data-node-id="node.id"
-      contenteditable="true"
+      :contenteditable="readonly ? 'false' : 'true'"
       spellcheck="false"
       :style="editorStyle"
       @focus="onFocus"
       @blur="onBlur"
       @input="onInput"
+      @compositionstart="onCompositionStart"
+      @compositionend="onCompositionEnd"
       @keydown="onKeyDown"
       @pointerdown="onPointerDown"
       @paste.prevent

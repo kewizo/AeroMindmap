@@ -45,13 +45,15 @@ function nodeTextFill(node) {
   return 'var(--ink)'
 }
 
-function textAnchor(node) {
-  return node.align === 'left' ? 'start' : node.align === 'right' ? 'end' : 'middle'
+function textAnchor(node, line) {
+  const align = line?.align || node.align
+  return align === 'left' ? 'start' : align === 'right' ? 'end' : 'middle'
 }
 
-function textX(node) {
-  if (node.align === 'left') return -node.w / 2 + 14
-  if (node.align === 'right') return node.w / 2 - 14
+function textX(node, line) {
+  const align = line?.align || node.align
+  if (align === 'left') return -node.w / 2 + 14
+  if (align === 'right') return node.w / 2 - 14
   return 0
 }
 </script>
@@ -83,9 +85,9 @@ function textX(node) {
         <text
           v-for="(line, lineIndex) in block.lines"
           :key="`line-${blockIndex}-${lineIndex}`"
-          :x="textX(node)"
+          :x="textX(node, line)"
           :y="block.textOffsetY + (lineIndex - (block.lines.length - 1) / 2) * node.lineHeight"
-          :text-anchor="textAnchor(node)"
+          :text-anchor="textAnchor(node, line)"
           dominant-baseline="central"
           :font-size="node.fontSize"
           :font-weight="node.bold ? 700 : 500"

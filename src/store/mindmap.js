@@ -1,5 +1,6 @@
 import { reactive, watch } from 'vue'
 import {
+  applyParagraphsToNode,
   cloneNode,
   countNodes,
   createDocument as makeDocument,
@@ -7,12 +8,22 @@ import {
   createNode,
   createSampleDoc,
   DEFAULT_DOC_SETTINGS,
+  isValidAlign,
   normalizeDocument,
   normalizeFolder,
   normalizeHighlightRanges,
+  normalizeParagraphs,
+  paragraphsToRich,
+  paragraphsToText,
   uid,
 } from '../model/mindmap'
-import { htmlHasFormatting, parseRich, removeRichMedia, sanitizeRich } from '../model/rich'
+import {
+  htmlHasFormatting,
+  removeRichMedia,
+  richToPlain,
+  sanitizeRich,
+  splitRichLines,
+} from '../model/rich'
 import {
   deleteDocument as dbDeleteDocument,
   deleteFolder as dbDeleteFolder,
@@ -100,6 +111,7 @@ export const state = reactive({
   folderId: null,
   doc: null,
   editorMode: 'map',
+  readOnly: false,
   selectedId: null,
   editingId: null,
   history: [],
@@ -247,7 +259,8 @@ function touch() {
 }
 
 function commit(mutate) {
-  if (!state.doc) return
+  // 只读模式（打开已有文档的默认状态）下禁止一切结构性/内容修改。
+  if (!state.doc || state.readOnly) return
   state.history.push(snapshot())
   if (state.history.length > 80) state.history.shift()
   state.future.length = 0
@@ -256,7 +269,7 @@ function commit(mutate) {
 }
 
 export function pushHistory() {
-  if (!state.doc) return
+  if (!state.doc || state.readOnly) return
   state.history.push(snapshot())
   if (state.history.length > 80) state.history.shift()
   state.future.length = 0
@@ -410,10 +423,12 @@ export function folderItems(folderId = state.folderId) {
 
 /* ------------------------------ 文档 ------------------------------ */
 
-export function openDocument(id) {
+export function openDocument(id, options = {}) {
   const doc = state.docs.find((item) => item.id === id)
   if (!doc) return
   state.doc = doc
+  // 打开已有文档默认只读；新建文档由 createNewDocument 显式传入可编辑。
+  state.readOnly = options.readOnly !== undefined ? !!options.readOnly : true
   state.editorMode = doc.mode === 'outline' ? 'outline' : 'map'
   state.selectedId = doc.root.id
   state.editingId = null
@@ -449,7 +464,8 @@ export async function createNewDocument(title = '未命名导图', options = {})
   } catch {
     /* ignore */
   }
-  openDocument(doc.id)
+  // 新建文档直接进入编辑状态。
+  openDocument(doc.id, { readOnly: false })
   return doc
 }
 
@@ -465,17 +481,40 @@ export async function renameDocument(id, title) {
   }
 }
 
+/** 深拷贝文档内容：重建节点 id，并同步重映射关联线，图片/表格随节点一起复制。 */
+function cloneDocContent(source) {
+  const root = cloneNode(source.root)
+  const idMap = new Map()
+  const walk = (from, to) => {
+    idMap.set(from.id, to.id)
+    ;(from.children || []).forEach((child, index) => {
+      if (to.children?.[index]) walk(child, to.children[index])
+    })
+  }
+  walk(source.root, root)
+  const relations = (source.relations || [])
+    .map((relation) => ({
+      id: uid('rel'),
+      from: idMap.get(relation.from),
+      to: idMap.get(relation.to),
+    }))
+    .filter((relation) => relation.from && relation.to)
+  return { root, relations }
+}
+
 export async function duplicateDocument(id) {
   const source = state.docs.find((item) => item.id === id)
   if (!source) return null
+  const { root, relations } = cloneDocContent(source)
   const copy = normalizeDocument({
     id: uid('doc'),
-    title: `${source.title} 副本`,
+    title: `${source.title || '未命名导图'} 副本`,
     mode: source.mode,
     folderId: source.folderId || null,
     updatedAt: Date.now(),
     settings: { ...source.settings },
-    root: cloneNode(source.root),
+    relations,
+    root,
   })
   state.docs.unshift(copy)
   try {
@@ -484,6 +523,129 @@ export async function duplicateDocument(id) {
     /* ignore */
   }
   return copy
+}
+
+/** 文件夹自身及其全部子文件夹 id，用于移动成环校验与选择器禁用。 */
+export function folderDescendantIds(id) {
+  const ids = new Set()
+  if (!id) return ids
+  const stack = [id]
+  while (stack.length) {
+    const current = stack.pop()
+    if (!current || ids.has(current)) continue
+    ids.add(current)
+    for (const folder of state.folders) {
+      if (folder.parentId === current) stack.push(folder.id)
+    }
+  }
+  return ids
+}
+
+export async function moveFolder(id, parentId) {
+  const folder = state.folders.find((item) => item.id === id)
+  if (!folder) return false
+  const target = parentId || null
+  if (target) {
+    if (!state.folders.some((item) => item.id === target)) return false
+    // 不能移动到自身或自身的子目录，否则目录树成环。
+    if (folderDescendantIds(id).has(target)) return false
+  }
+  if ((folder.parentId || null) === target) return true
+  folder.parentId = target
+  folder.updatedAt = Date.now()
+  try {
+    await putFolder(snapshotDoc(folder))
+  } catch {
+    /* ignore */
+  }
+  return true
+}
+
+/** 批量移动（文件可混合文件夹）；先整体校验，任一目标非法则不执行。 */
+export async function moveItems(items, folderId) {
+  const list = (Array.isArray(items) ? items : []).filter(Boolean)
+  if (!list.length) return { moved: 0, failed: 0 }
+  const target = folderId || null
+  if (target && !state.folders.some((folder) => folder.id === target)) {
+    return { moved: 0, failed: list.length }
+  }
+  for (const item of list) {
+    if (item.kind !== 'folder') continue
+    if (!state.folders.some((folder) => folder.id === item.id)) {
+      return { moved: 0, failed: list.length }
+    }
+    if (target && folderDescendantIds(item.id).has(target)) {
+      return { moved: 0, failed: list.length }
+    }
+  }
+  let moved = 0
+  for (const item of list) {
+    if (item.kind === 'folder') {
+      if (await moveFolder(item.id, target)) moved += 1
+    } else {
+      const doc = state.docs.find((entry) => entry.id === item.id)
+      if (!doc) continue
+      doc.folderId = target
+      doc.updatedAt = Date.now()
+      try {
+        await putDocument(snapshotDoc(doc))
+      } catch {
+        /* ignore */
+      }
+      moved += 1
+    }
+  }
+  return { moved, failed: list.length - moved }
+}
+
+/** 复制文件夹及其子目录、内部文档（图片等附件随 JSON 一起深拷贝）。 */
+export async function duplicateFolder(id) {
+  const source = state.folders.find((item) => item.id === id)
+  if (!source) return null
+  const foldersToAdd = []
+  const docsToAdd = []
+
+  const copyFolder = (folder, parentId, isRoot) => {
+    const copy = normalizeFolder({
+      id: uid('fld'),
+      title: isRoot ? `${folder.title || '新建文件夹'} 副本` : folder.title,
+      parentId: parentId || null,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    })
+    foldersToAdd.push(copy)
+    for (const child of state.folders.filter((item) => item.parentId === folder.id)) {
+      copyFolder(child, copy.id, false)
+    }
+    for (const doc of state.docs.filter((item) => item.folderId === folder.id)) {
+      const { root, relations } = cloneDocContent(doc)
+      docsToAdd.push(
+        normalizeDocument({
+          id: uid('doc'),
+          title: doc.title || '未命名导图',
+          mode: doc.mode,
+          folderId: copy.id,
+          updatedAt: Date.now(),
+          settings: { ...doc.settings },
+          relations,
+          root,
+        })
+      )
+    }
+  }
+
+  copyFolder(source, source.parentId || null, true)
+  state.folders.push(...foldersToAdd)
+  state.docs.unshift(...docsToAdd)
+  try {
+    await Promise.all([
+      ...foldersToAdd.map((folder) => putFolder(snapshotDoc(folder))),
+      ...docsToAdd.map((doc) => putDocument(snapshotDoc(doc))),
+    ])
+  } catch {
+    /* ignore */
+  }
+  return foldersToAdd[0] || null
 }
 
 export function copyDocumentClipboard(id) {
@@ -660,6 +822,25 @@ export function removeNode(id = state.selectedId) {
   state.editingId = null
 }
 
+function paragraphFallback(node) {
+  return isValidAlign(node?.style?.align) ? node.style.align : 'center'
+}
+
+/** 用段落文本/HTML 重建段落数组，按下标保留原有段落对齐。 */
+function buildParagraphList(node, plainLines, htmlLines = []) {
+  const old = Array.isArray(node.paragraphs) ? node.paragraphs : []
+  const fallback = paragraphFallback(node)
+  return plainLines.map((text, index) => ({
+    text: String(text ?? ''),
+    align: isValidAlign(old[index]?.align) ? old[index].align : fallback,
+    html: htmlLines[index] || '',
+  }))
+}
+
+function writeParagraphs(node, list) {
+  applyParagraphsToNode(node, list, paragraphFallback(node))
+}
+
 export function setText(id, text) {
   const hit = findNode(id)
   if (!hit) {
@@ -670,10 +851,12 @@ export function setText(id, text) {
   const empty = !raw.trim()
   const value = raw.trim() || '未命名主题'
   const dropMedia = empty && !!(hit.node.image || hit.node.table)
-  if (hit.node.text !== value || hit.node.rich || dropMedia) {
+  const list = buildParagraphList(hit.node, value.split('\n'))
+  const nextText = paragraphsToText(list)
+  const nextRich = paragraphsToRich(list)
+  if (hit.node.text !== nextText || hit.node.rich !== nextRich || dropMedia) {
     commit(() => {
-      hit.node.text = value
-      hit.node.rich = ''
+      writeParagraphs(hit.node, list)
       if (dropMedia) {
         hit.node.image = null
         hit.node.table = null
@@ -690,40 +873,77 @@ export function setRich(id, html) {
     return
   }
   const clean = sanitizeRich(html)
-  const plain = parseRich(clean)
-    .map((run) => run.text)
-    .join('')
-    .replace(/[\r\n]+$/, '')
+  const htmlLines = clean ? splitRichLines(clean) : ['']
+  let plainLines = htmlLines.map((line) => richToPlain(line))
+  let plain = plainLines.join('\n').replace(/[\r\n]+$/, '')
   const hasMedia = !!(hit.node.image || hit.node.table)
   // 有媒体时允许文字为空，清空文字不应顺带删除媒体。
-  const value = plain.trim() ? plain : hasMedia ? '' : '未命名主题'
-  const nextRich = htmlHasFormatting(clean) ? clean : ''
-  if (hit.node.text !== value || hit.node.rich !== nextRich) {
-    commit(() => {
-      hit.node.text = value
-      hit.node.rich = nextRich
-    })
+  if (!plain.trim()) {
+    plain = hasMedia ? '' : '未命名主题'
+    plainLines = [plain]
+  }
+  const richLines = htmlLines.map((line) => (htmlHasFormatting(line) ? line : ''))
+  const list = buildParagraphList(hit.node, plainLines, richLines)
+  const nextText = paragraphsToText(list)
+  const nextRich = paragraphsToRich(list)
+  if (hit.node.text !== nextText || hit.node.rich !== nextRich) {
+    commit(() => writeParagraphs(hit.node, list))
   }
   state.editingId = null
+}
+
+/** 提交段落数组（编辑浮层使用），text/rich 会同步派生。 */
+export function setNodeParagraphs(id, paragraphs) {
+  const hit = findNode(id)
+  if (!hit) return
+  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const nextText = paragraphsToText(list)
+  const nextRich = paragraphsToRich(list)
+  if (hit.node.text === nextText && hit.node.rich === nextRich) {
+    state.editingId = null
+    return
+  }
+  commit(() => writeParagraphs(hit.node, list))
+  state.editingId = null
+}
+
+/** 编辑过程中的段落实时同步，不产生撤销记录。 */
+export function setNodeParagraphsLive(id, paragraphs) {
+  if (state.readOnly) return
+  const hit = findNode(id)
+  if (!hit) return
+  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const nextText = paragraphsToText(list)
+  const nextRich = paragraphsToRich(list)
+  if (hit.node.text === nextText && hit.node.rich === nextRich) return
+  writeParagraphs(hit.node, list)
+  touch()
 }
 
 export function insertNodeLineBreak(id = state.selectedId) {
   const hit = findNode(id)
   if (!hit) return
   commit(() => {
-    hit.node.text = `${hit.node.text || ''}\n`
-    if (hit.node.rich) hit.node.rich = `${hit.node.rich}<br>`
+    const fallback = paragraphFallback(hit.node)
+    const list = normalizeParagraphs(hit.node.paragraphs, fallback)
+    const align = isValidAlign(list[list.length - 1]?.align)
+      ? list[list.length - 1].align
+      : fallback
+    list.push({ text: '', align, html: '' })
+    writeParagraphs(hit.node, list)
   })
 }
 
 export function setNodeTextLive(id, text) {
+  if (state.readOnly) return
   const hit = findNode(id)
   if (!hit) return
   const value = String(text ?? '')
   const dropMedia = !value.trim() && !!(hit.node.image || hit.node.table)
-  if (hit.node.text === value && !hit.node.rich && !dropMedia) return
-  hit.node.text = value
-  hit.node.rich = ''
+  const list = buildParagraphList(hit.node, value.split('\n'))
+  const nextText = paragraphsToText(list)
+  if (hit.node.text === nextText && !hit.node.rich && !dropMedia) return
+  writeParagraphs(hit.node, list)
   if (dropMedia) {
     hit.node.image = null
     hit.node.table = null
@@ -732,18 +952,18 @@ export function setNodeTextLive(id, text) {
 }
 
 export function setNodeRichLive(id, html) {
+  if (state.readOnly) return ''
   const hit = findNode(id)
   if (!hit) return ''
   const clean = sanitizeRich(html)
-  const plain = parseRich(clean)
-    .map((run) => run.text)
-    .join('')
-    .replace(/[\r\n]+$/, '')
-  const value = plain.trim() ? plain : ''
-  const nextRich = htmlHasFormatting(clean) ? clean : ''
-  if (hit.node.text !== value || hit.node.rich !== nextRich) {
-    hit.node.text = value
-    hit.node.rich = nextRich
+  const htmlLines = clean ? splitRichLines(clean) : ['']
+  const plainLines = htmlLines.map((line) => richToPlain(line))
+  const richLines = htmlLines.map((line) => (htmlHasFormatting(line) ? line : ''))
+  const list = buildParagraphList(hit.node, plainLines, richLines)
+  const nextText = paragraphsToText(list)
+  const nextRich = paragraphsToRich(list)
+  if (hit.node.text !== nextText || hit.node.rich !== nextRich) {
+    writeParagraphs(hit.node, list)
     touch()
   }
   return clean
@@ -755,6 +975,39 @@ export function updateNodeStyle(patch, id = state.selectedId) {
   commit(() => {
     hit.node.style = { ...hit.node.style, ...patch }
   })
+}
+
+/** 只修改光标所在段落的对齐，其它段落保持不变。 */
+export function setParagraphAlign(index, align, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return
+  const value = align === 'left' || align === 'right' ? align : 'center'
+  const fallback = paragraphFallback(hit.node)
+  const list = normalizeParagraphs(hit.node.paragraphs, fallback)
+  const target = Math.max(0, Math.min(list.length - 1, Math.round(Number(index) || 0)))
+  if (list[target].align === value) return
+  commit(() => {
+    list[target] = { ...list[target], align: value }
+    writeParagraphs(hit.node, list)
+  })
+}
+
+// 兼容旧调用：lineIndex 现在表示段落下标。
+export function setNodeLineAlign(align, lineIndex, id = state.selectedId) {
+  setParagraphAlign(lineIndex, align, id)
+}
+
+/** 大纲保留入口：统一设置所有段落对齐（大纲界面本身不调用）。 */
+export function setNodeAlignAll(align, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit) return
+  const value = align === 'left' || align === 'right' ? align : 'center'
+  const fallback = paragraphFallback(hit.node)
+  const list = normalizeParagraphs(hit.node.paragraphs, fallback).map((item) => ({
+    ...item,
+    align: value,
+  }))
+  commit(() => writeParagraphs(hit.node, list))
 }
 
 function subtractHighlightRanges(ranges, start, end) {
@@ -955,7 +1208,17 @@ export function setNodeLink(id, link) {
   })
 }
 
+export function setReadOnly(value) {
+  state.readOnly = !!value
+  if (state.readOnly) state.editingId = null
+}
+
+export function toggleReadOnly() {
+  setReadOnly(!state.readOnly)
+}
+
 export function beginEdit(id = state.selectedId) {
+  if (state.readOnly) return
   if (findNode(id)) {
     state.selectedId = id
     state.editingId = id

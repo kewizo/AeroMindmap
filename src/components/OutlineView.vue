@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import FormatBar from './FormatBar.vue'
 import OutlineRichEditor from './OutlineRichEditor.vue'
 import {
@@ -12,9 +12,12 @@ import {
   outdentNode,
   removeNode,
   select,
+  setNodeAlignAll,
   setNodeImage,
+  setNodeLineAlign,
   setTableCellAlign,
   state,
+  toggleCollapse,
   updateNodeStyle,
 } from '../store/mindmap'
 
@@ -32,7 +35,8 @@ function flatten(
   output = []
 ) {
   output.push({ node, depth, parentId, ancestors, hasNext, hasPrev })
-  const children = node.children || []
+  // 收起状态与导图侧共用 node.collapsed：收起时大纲只显示当前节点。
+  const children = node.collapsed ? [] : node.children || []
   children.forEach((child, index) => {
     flatten(
       child,
@@ -103,9 +107,26 @@ const selectedNode = computed(() => {
 })
 
 const canAddRow = computed(() => !!selectedRow.value)
-const cellAlignVisible = computed(
-  () => cellSelection.id === state.selectedId && cellSelection.row >= 0
-)
+
+// 光标所在行，用于格式栏显示/操作当前行的对齐。
+const caretLine = ref(0)
+const activeLineAlign = computed(() => {
+  // 大纲始终左对齐，不读取导图段落对齐。
+  return 'left'
+})
+
+function syncCaretLine() {
+  const active = document.activeElement
+  if (!active?.classList?.contains('outline-rich-editor')) return
+  if (active.dataset.nodeId !== state.selectedId) return
+  const anchor = window.getSelection()?.anchorNode
+  const element = anchor?.nodeType === 1 ? anchor : anchor?.parentElement
+  const line = Number(element?.closest?.('.outline-line')?.dataset.line)
+  caretLine.value = Number.isFinite(line) ? line : 0
+}
+
+onMounted(() => document.addEventListener('selectionchange', syncCaretLine))
+onBeforeUnmount(() => document.removeEventListener('selectionchange', syncCaretLine))
 
 function focusRow(id) {
   nextTick(() => {
@@ -301,6 +322,25 @@ function chooseTable() {
   if (row) openTablePicker(row)
 }
 
+// 当前聚焦的大纲编辑器光标所在行；未聚焦时返回 null，回退为节点整体对齐。
+function focusedLineIndex() {
+  const active = document.activeElement
+  if (!active?.classList?.contains('outline-rich-editor')) return null
+  if (active.dataset.nodeId !== state.selectedId) return null
+  const selection = window.getSelection()
+  const anchor = selection?.anchorNode
+  const element = anchor?.nodeType === 1 ? anchor : anchor?.parentElement
+  const lineEl = element?.closest?.('.outline-line')
+  const line = Number(lineEl?.dataset.line)
+  return Number.isFinite(line) ? line : 0
+}
+
+function toggleRow(row) {
+  if (!row?.node?.children?.length) return
+  select(row.node.id)
+  toggleCollapse(row.node.id)
+}
+
 function applyFormat({ type, value }) {
   const node = selectedNode.value
   if (!node) return
@@ -309,7 +349,9 @@ function applyFormat({ type, value }) {
     if (cellSelection.id === state.selectedId && cellSelection.row >= 0 && cellSelection.col >= 0) {
       setTableCellAlign(cellSelection.row, cellSelection.col, value, cellSelection.id)
     } else {
-      updateNodeStyle({ align: value })
+      const line = focusedLineIndex()
+      if (line === null) setNodeAlignAll(value, state.selectedId)
+      else setNodeLineAlign(value, line, state.selectedId)
     }
   } else if (type === 'bold') updateNodeStyle({ bold: !node.bold })
   else if (type === 'italic') updateNodeStyle({ italic: !node.italic })
@@ -366,11 +408,11 @@ function linkStyle(row) {
 <template>
   <div class="outline-view">
     <FormatBar
-      v-if="selectedNode"
+      v-if="selectedNode && !state.readOnly"
       class="outline-format"
       :node="selectedNode"
-      :align="activeCellAlign()"
-      :hide-align="!cellAlignVisible"
+      :align="activeCellAlign() || activeLineAlign"
+      hide-align
       hide-bg
       @apply="applyFormat"
     >
@@ -468,6 +510,7 @@ function linkStyle(row) {
             <OutlineRichEditor
               :node="row.node"
               :depth="row.depth"
+              :readonly="state.readOnly"
               @focus="onFocus(row)"
               @enter="addRowSibling(row)"
               @tab="onTabRow(row, $event)"
@@ -476,6 +519,20 @@ function linkStyle(row) {
             <span v-if="row.node.link" class="outline-tag">链接</span>
           </div>
         </div>
+        <button
+          v-if="row.node.children?.length"
+          class="outline-toggle"
+          :class="{ collapsed: row.node.collapsed }"
+          :title="row.node.collapsed ? '展开子级' : '收起子级'"
+          :aria-label="row.node.collapsed ? '展开子级' : '收起子级'"
+          :aria-expanded="row.node.collapsed ? 'false' : 'true'"
+          @mousedown.prevent
+          @click.stop="toggleRow(row)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 5l7 7-7 7" />
+          </svg>
+        </button>
       </div>
     </div>
 

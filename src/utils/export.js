@@ -4,6 +4,8 @@ import { Share } from '@capacitor/share'
 import { computeLayout, NODE_PAD_X, relationRoutes } from '../model/layout'
 import { richToMarkdown } from '../model/rich'
 import { settings, state, THEMES } from '../store/mindmap'
+import { buildVectorPdfBase64 } from './pdf'
+import { buildXmindBlob } from './xmind'
 import { createZip } from './zip'
 
 const FONT_STACK =
@@ -85,13 +87,15 @@ function nodeTextColor(node, theme) {
   return theme.text
 }
 
-function textAnchor(node) {
-  return node.align === 'left' ? 'start' : node.align === 'right' ? 'end' : 'middle'
+function textAnchor(node, line) {
+  const align = line?.align || node.align
+  return align === 'left' ? 'start' : align === 'right' ? 'end' : 'middle'
 }
 
-function textX(node) {
-  if (node.align === 'left') return -node.w / 2 + NODE_PAD_X
-  if (node.align === 'right') return node.w / 2 - NODE_PAD_X
+function textX(node, line) {
+  const align = line?.align || node.align
+  if (align === 'left') return -node.w / 2 + NODE_PAD_X
+  if (align === 'right') return node.w / 2 - NODE_PAD_X
   return 0
 }
 
@@ -197,9 +201,10 @@ export function buildSvgMarkup(doc = state.doc) {
           Math.round(node.fontSize * 1.45),
           Math.max(10, node.lineHeight - 1)
         )
+        const align = line.align || node.align
         const lineLeft =
-          textX(node) -
-          (node.align === 'center' ? line.width / 2 : node.align === 'right' ? line.width : 0)
+          textX(node, line) -
+          (align === 'center' ? line.width / 2 : align === 'right' ? line.width : 0)
         const x = lineLeft + item.x
         const centerY =
           block.textOffsetY + (item.line - (block.lines.length - 1) / 2) * node.lineHeight
@@ -231,9 +236,9 @@ export function buildSvgMarkup(doc = state.doc) {
           })
           .join('')
         parts.push(
-          `<text x="${textX(node).toFixed(1)}" y="${y.toFixed(
+          `<text x="${textX(node, line).toFixed(1)}" y="${y.toFixed(
             1
-          )}" text-anchor="${textAnchor(node)}" dominant-baseline="central" font-size="${
+          )}" text-anchor="${textAnchor(node, line)}" dominant-baseline="central" font-size="${
             node.fontSize
           }" letter-spacing="${node.letterSpacing}" fill="${baseColor}">${tspans}</text>`
         )
@@ -285,66 +290,45 @@ function loadImage(src) {
   })
 }
 
-async function renderToCanvas(scale = 2, doc = state.doc) {
+async function renderToCanvas(scale = 3, doc = state.doc) {
   const { markup, width, height } = buildSvgMarkup(doc)
   const blob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   try {
     const image = await loadImage(url)
-    const ratio = Math.max(0.5, Math.min(scale, 4096 / width, 4096 / height))
+    // 4096 在 3x/4x 时过早触发降采样；提高到 8192 并限制总像素，兼顾清晰度与移动端内存。
+    const ratio = Math.max(
+      0.1,
+      Math.min(
+        Number(scale) || 1,
+        8192 / width,
+        8192 / height,
+        Math.sqrt(24_000_000 / (width * height))
+      )
+    )
     const canvas = document.createElement('canvas')
     canvas.width = Math.round(width * ratio)
     canvas.height = Math.round(height * ratio)
     const context = canvas.getContext('2d')
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'high'
     context.fillStyle = currentTheme().canvas
     context.fillRect(0, 0, canvas.width, canvas.height)
     context.drawImage(image, 0, 0, canvas.width, canvas.height)
-    return { canvas, width, height }
+    return { canvas, width, height, scale: ratio }
   } finally {
     URL.revokeObjectURL(url)
   }
 }
 
-export async function buildPngDataUrl(scale = 2, doc = state.doc) {
+export async function buildPngDataUrl(scale = 3, doc = state.doc) {
   const { canvas } = await renderToCanvas(scale, doc)
   return canvas.toDataURL('image/png')
 }
 
-function buildPdfBase64(jpegBase64, imageWidth, imageHeight, pageWidth, pageHeight) {
-  const jpeg = atob(jpegBase64)
-  const content = `q\n${pageWidth} 0 0 ${pageHeight} 0 0 cm\n/Im0 Do\nQ`
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>`,
-    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
-    `<< /Type /XObject /Subtype /Image /Width ${imageWidth} /Height ${imageHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n${jpeg}\nendstream`,
-  ]
-
-  let pdf = '%PDF-1.4\n'
-  const offsets = [0]
-  objects.forEach((body, index) => {
-    offsets.push(pdf.length)
-    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`
-  })
-
-  const xrefStart = pdf.length
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
-  for (let index = 1; index <= objects.length; index += 1) {
-    pdf += `${String(offsets[index]).padStart(10, '0')} 00000 n \n`
-  }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`
-  return btoa(pdf)
-}
-
+/** PDF 直接按布局绘制矢量路径与文字，不把整张位图塞进页面。 */
 export async function buildPdfBase64String(doc = state.doc) {
-  const { canvas, width, height } = await renderToCanvas(3, doc)
-  const jpegBase64 = canvas.toDataURL('image/jpeg', 0.95).split(',')[1]
-  const limit = 14400
-  const ratio = Math.min(1, limit / width, limit / height)
-  const pageWidth = Math.max(1, Math.round(width * ratio))
-  const pageHeight = Math.max(1, Math.round(height * ratio))
-  return buildPdfBase64(jpegBase64, canvas.width, canvas.height, pageWidth, pageHeight)
+  return buildVectorPdfBase64(doc)
 }
 
 function base64ToBlob(base64, mime) {
@@ -452,8 +436,8 @@ async function shareGenerated({ filename, data, mime }) {
   return { shared: false, downloaded: true }
 }
 
-export async function sharePng() {
-  const dataUrl = await buildPngDataUrl()
+export async function sharePng(scale = 3) {
+  const dataUrl = await buildPngDataUrl(scale)
   return shareGenerated({
     filename: safeFilename('png'),
     data: dataUrl.split(',')[1],
@@ -466,10 +450,21 @@ export async function sharePdf() {
   return shareGenerated({ filename: safeFilename('pdf'), data: base64, mime: 'application/pdf' })
 }
 
-export async function exportPng() {
-  const dataUrl = await buildPngDataUrl()
+export async function exportPng(scale = 3) {
+  const dataUrl = await buildPngDataUrl(scale)
   const base64 = dataUrl.split(',')[1]
   await saveFile({ filename: safeFilename('png'), data: base64, mime: 'image/png', base64: true })
+}
+
+export async function exportXmind(doc = state.doc) {
+  const blob = await buildXmindBlob(doc)
+  const base64 = await blobToBase64(blob)
+  await saveFile({
+    filename: safeDocFilename(doc, 'xmind'),
+    data: base64,
+    mime: 'application/vnd.xmind.workbook',
+    base64: true,
+  })
 }
 
 export async function exportMarkdown() {
@@ -508,7 +503,7 @@ export async function exportFolderZip({ folderName, docs, format, onProgress }) 
 
     if (format === 'png') {
       extension = 'png'
-      const dataUrl = await buildPngDataUrl(2, doc)
+      const dataUrl = await buildPngDataUrl(3, doc)
       data = base64ToBytes(dataUrl.split(',')[1])
     } else if (format === 'pdf') {
       extension = 'pdf'

@@ -1,8 +1,8 @@
 <script setup>
 import { computed } from 'vue'
-import { redo, setEditorMode, state, undo } from '../store/mindmap'
+import { redo, setEditorMode, state, toggleReadOnly, undo } from '../store/mindmap'
 
-defineEmits(['back', 'open-settings', 'open-export'])
+defineEmits(['back', 'open-settings'])
 
 const canUndo = computed(() => state.history.length > 0)
 const canRedo = computed(() => state.future.length > 0)
@@ -10,6 +10,14 @@ const isOutline = computed(() => state.editorMode === 'outline')
 
 function toggleMode() {
   setEditorMode(isOutline.value ? 'map' : 'outline')
+}
+
+function onToggleReadOnly() {
+  // 切到只读前先让正在编辑的内容失焦提交，避免草稿丢失。
+  if (!state.readOnly && document.activeElement?.blur) {
+    document.activeElement.blur()
+  }
+  toggleReadOnly()
 }
 </script>
 
@@ -36,6 +44,7 @@ function toggleMode() {
           class="doc-title"
           maxlength="40"
           spellcheck="false"
+          :readonly="state.readOnly"
           aria-label="导图标题"
         />
         <span class="save-state"><i></i>已保存到本机</span>
@@ -61,22 +70,32 @@ function toggleMode() {
         </svg>
         <span>{{ isOutline ? '大纲' : '导图' }}</span>
       </button>
-      <button class="icon-btn" :disabled="!canUndo" title="撤销" aria-label="撤销" @click="undo">
+      <button class="icon-btn" :disabled="state.readOnly || !canUndo" title="撤销" aria-label="撤销" @click="undo">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M9 14L4 9l5-5" />
           <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H12" />
         </svg>
       </button>
-      <button class="icon-btn" :disabled="!canRedo" title="重做" aria-label="重做" @click="redo">
+      <button class="icon-btn" :disabled="state.readOnly || !canRedo" title="重做" aria-label="重做" @click="redo">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M15 14l5-5-5-5" />
           <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H12" />
         </svg>
       </button>
-      <button class="icon-btn" title="导出" aria-label="导出" @click="$emit('open-export')">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3v12M7.5 10.5L12 15l4.5-4.5" />
-          <path d="M4.5 16.5V18a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-1.5" />
+      <button
+        class="icon-btn mode-btn edit-toggle"
+        :class="{ active: !state.readOnly }"
+        :title="state.readOnly ? '切换到编辑' : '切换到只读'"
+        :aria-label="state.readOnly ? '切换到编辑' : '切换到只读'"
+        @click="onToggleReadOnly"
+      >
+        <svg v-if="state.readOnly" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+          <path d="M13.5 6.5l3 3" />
+        </svg>
+        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4.5" y="10" width="15" height="10" rx="2.5" />
+          <path d="M8 10V7.5a4 4 0 0 1 8 0V10" />
         </svg>
       </button>
       <button class="icon-btn" title="设置" aria-label="设置" @click="$emit('open-settings')">

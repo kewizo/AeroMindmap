@@ -143,6 +143,53 @@ export function richToPlain(html) {
   return (root.textContent || '').replace(/\u00a0/g, ' ')
 }
 
+/**
+ * 把富文本按换行拆成段落级 HTML：顶层及嵌套的 <br>、<div>、<p> 都视为段落分隔。
+ * 行内格式会被重新包好，图片/表格占位标记保持在原段落内。
+ */
+export function splitRichLines(html) {
+  const root = parseFragment(html)
+  if (!root) return []
+  const split = (parent) => {
+    const parts = ['']
+    const pushText = (value) => {
+      parts[parts.length - 1] += value
+    }
+    const br = () => parts.push('')
+    for (const child of [...parent.childNodes]) {
+      if (child.nodeType === 3) {
+        pushText(escapeText(child.nodeValue || ''))
+        continue
+      }
+      if (child.nodeType !== 1) continue
+      const tag = child.tagName.toUpperCase()
+      if (tag === 'BR') {
+        br()
+        continue
+      }
+      if (tag === 'DIV' || tag === 'P') {
+        if (parts[parts.length - 1]) br()
+        split(child).forEach((value, index) => {
+          if (index) br()
+          pushText(value)
+        })
+        continue
+      }
+      const attrs = [...child.attributes]
+        .map((attr) => ` ${attr.name}="${escapeAttr(attr.value)}"`)
+        .join('')
+      const open = `<${child.tagName.toLowerCase()}${attrs}>`
+      const close = `</${child.tagName.toLowerCase()}>`
+      split(child).forEach((value, index) => {
+        if (index) br()
+        if (value) pushText(`${open}${value}${close}`)
+      })
+    }
+    return parts
+  }
+  return split(root)
+}
+
 export function htmlHasFormatting(html) {
   return /<(b|strong|i|em|u|span|br|div|p)\b/i.test(String(html || ''))
 }
