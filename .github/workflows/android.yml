@@ -77,28 +77,40 @@ jobs:
           KEY_ALIAS: ${{ secrets.AERO_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
         run: |
-          echo "AERO_KEYSTORE_BASE64: $([ -n "$KEYSTORE_BASE64" ] && echo present || echo empty)"
-          echo "AERO_KEYSTORE_PASSWORD: $([ -n "$KEYSTORE_PASSWORD" ] && echo present || echo empty)"
-          echo "AERO_KEY_ALIAS: $([ -n "$KEY_ALIAS" ] && echo present || echo empty)"
-          echo "AERO_KEY_PASSWORD: $([ -n "$KEY_PASSWORD" ] && echo present || echo empty)"
+          clean_secret() {
+            printf '%s' "$1" \
+              | tr -d '\r' \
+              | tr -d '\n' \
+              | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+          }
 
-          if [ -z "$KEYSTORE_BASE64" ]; then
+          CLEAN_BASE64="$(clean_secret "$KEYSTORE_BASE64" | tr -d '[:space:]')"
+          CLEAN_STORE_PASSWORD="$(clean_secret "$KEYSTORE_PASSWORD")"
+          CLEAN_KEY_ALIAS="$(clean_secret "$KEY_ALIAS")"
+          CLEAN_KEY_PASSWORD="$(clean_secret "$KEY_PASSWORD")"
+
+          echo "AERO_KEYSTORE_BASE64: $([ -n "$CLEAN_BASE64" ] && echo present || echo empty)"
+          echo "AERO_KEYSTORE_PASSWORD: $([ -n "$CLEAN_STORE_PASSWORD" ] && echo present || echo empty)"
+          echo "AERO_KEY_ALIAS: $([ -n "$CLEAN_KEY_ALIAS" ] && echo present || echo empty)"
+          echo "AERO_KEY_PASSWORD: $([ -n "$CLEAN_KEY_PASSWORD" ] && echo present || echo empty)"
+
+          if [ -z "$CLEAN_BASE64" ]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::warning::Missing AERO_KEYSTORE_BASE64. Falling back to an unsigned debug APK."
             exit 0
           fi
 
           missing=0
-          if [ -z "$KEYSTORE_PASSWORD" ]; then
-            echo "::error::AERO_KEYSTORE_PASSWORD is empty."
+          if [ -z "$CLEAN_STORE_PASSWORD" ]; then
+            echo "::error::AERO_KEYSTORE_PASSWORD is empty after cleaning."
             missing=1
           fi
-          if [ -z "$KEY_ALIAS" ]; then
-            echo "::error::AERO_KEY_ALIAS is empty."
+          if [ -z "$CLEAN_KEY_ALIAS" ]; then
+            echo "::error::AERO_KEY_ALIAS is empty after cleaning."
             missing=1
           fi
-          if [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::AERO_KEY_PASSWORD is empty."
+          if [ -z "$CLEAN_KEY_PASSWORD" ]; then
+            echo "::error::AERO_KEY_PASSWORD is empty after cleaning."
             missing=1
           fi
           if [ "$missing" -ne 0 ]; then
@@ -107,11 +119,6 @@ jobs:
           fi
 
           KS="$RUNNER_TEMP/aeromindmap-release.jks"
-          CLEAN_BASE64="$(printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]')"
-          if [ -z "$CLEAN_BASE64" ]; then
-            echo "::error::AERO_KEYSTORE_BASE64 is empty after removing whitespace."
-            exit 1
-          fi
           if ! printf '%s' "$CLEAN_BASE64" | base64 -d > "$KS" 2> "$RUNNER_TEMP/base64-decode.err"; then
             echo "::error::AERO_KEYSTORE_BASE64 is not valid Base64."
             sed -n '1,5p' "$RUNNER_TEMP/base64-decode.err"
@@ -127,17 +134,55 @@ jobs:
             echo "::error::keytool not found; JDK setup failed."
             exit 1
           fi
-          if ! keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" > "$RUNNER_TEMP/keystore-aliases.txt" 2>&1; then
+          if ! LC_ALL=C keytool -list -keystore "$KS" -storepass "$CLEAN_STORE_PASSWORD" > "$RUNNER_TEMP/keystore-aliases.txt" 2>&1; then
             echo "::error::keytool could not open the decoded keystore. AERO_KEYSTORE_PASSWORD may be wrong, or the Base64 content is not a keystore."
             sed -n '1,20p' "$RUNNER_TEMP/keystore-aliases.txt"
             exit 1
           fi
-          echo "Keystore opened successfully. Aliases (compare with AERO_KEY_ALIAS):"
+          echo "Keystore opened successfully. Alias list:"
           cat "$RUNNER_TEMP/keystore-aliases.txt"
-          if ! keytool -list -alias "$KEY_ALIAS" -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
-            echo "::error::AERO_KEY_ALIAS does not match any alias in the keystore."
+
+          ACTUAL_ALIASES=()
+          while IFS= read -r alias; do
+            [ -n "$alias" ] && ACTUAL_ALIASES+=("$alias")
+          done < <(awk -F',' '/PrivateKeyEntry|trustedCertEntry|SecretKeyEntry/ { alias=$1; gsub(/^[ \t]+|[ \t]+$/, "", alias); if (alias != "") print alias }' "$RUNNER_TEMP/keystore-aliases.txt" | sort -u)
+
+          if [ "${#ACTUAL_ALIASES[@]}" -eq 0 ]; then
+            echo "::error::Could not parse any alias from keytool output."
             exit 1
           fi
+          echo "Parsed keystore aliases:"
+          printf '  - %s\n' "${ACTUAL_ALIASES[@]}"
+
+          CLEAN_KEY_ALIAS_LOWER="$(printf '%s' "$CLEAN_KEY_ALIAS" | tr '[:upper:]' '[:lower:]')"
+          MATCHED_ALIAS=""
+          for actual in "${ACTUAL_ALIASES[@]}"; do
+            actual_lower="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+            if [ "$actual_lower" = "$CLEAN_KEY_ALIAS_LOWER" ]; then
+              MATCHED_ALIAS="$actual"
+              break
+            fi
+          done
+
+          if [ -z "$MATCHED_ALIAS" ]; then
+            if [ "${#ACTUAL_ALIASES[@]}" -eq 1 ]; then
+              MATCHED_ALIAS="${ACTUAL_ALIASES[0]}"
+              echo "::warning::AERO_KEY_ALIAS did not match the keystore; automatically using the only alias: $MATCHED_ALIAS"
+            else
+              echo "::error::AERO_KEY_ALIAS does not match any alias in the keystore."
+              echo "Actual aliases:"
+              printf '  - %s\n' "${ACTUAL_ALIASES[@]}"
+              exit 1
+            fi
+          else
+            echo "Using keystore alias: $MATCHED_ALIAS"
+          fi
+
+          {
+            printf 'AEROMINDMAP_KEY_ALIAS=%s\n' "$MATCHED_ALIAS"
+            printf 'AEROMINDMAP_STORE_PASSWORD=%s\n' "$CLEAN_STORE_PASSWORD"
+            printf 'AEROMINDMAP_KEY_PASSWORD=%s\n' "$CLEAN_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
           echo "signed=true" >> "$GITHUB_OUTPUT"
           echo "Using release signing from repository secrets."
 
@@ -146,23 +191,32 @@ jobs:
         working-directory: android
         env:
           AEROMINDMAP_KEYSTORE_PATH: ${{ runner.temp }}/aeromindmap-release.jks
-          AEROMINDMAP_STORE_PASSWORD: ${{ secrets.AERO_KEYSTORE_PASSWORD }}
-          AEROMINDMAP_KEY_ALIAS: ${{ secrets.AERO_KEY_ALIAS }}
-          AEROMINDMAP_KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
         run: |
-          echo "AERO_KEYSTORE_PASSWORD: $([ -n "$AEROMINDMAP_STORE_PASSWORD" ] && echo present || echo empty)"
-          echo "AERO_KEY_ALIAS: $([ -n "$AEROMINDMAP_KEY_ALIAS" ] && echo present || echo empty)"
-          echo "AERO_KEY_PASSWORD: $([ -n "$AEROMINDMAP_KEY_PASSWORD" ] && echo present || echo empty)"
+          clean_secret() {
+            printf '%s' "$1" \
+              | tr -d '\r' \
+              | tr -d '\n' \
+              | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+          }
+
+          CLEAN_KEY_ALIAS="$(clean_secret "$AEROMINDMAP_KEY_ALIAS")"
+          CLEAN_STORE_PASSWORD="$(clean_secret "$AEROMINDMAP_STORE_PASSWORD")"
+          CLEAN_KEY_PASSWORD="$(clean_secret "$AEROMINDMAP_KEY_PASSWORD")"
+
+          echo "AERO_KEYSTORE_PASSWORD: $([ -n "$CLEAN_STORE_PASSWORD" ] && echo present || echo empty)"
+          echo "AERO_KEY_ALIAS: $([ -n "$CLEAN_KEY_ALIAS" ] && echo present || echo empty)"
+          echo "AERO_KEY_PASSWORD: $([ -n "$CLEAN_KEY_PASSWORD" ] && echo present || echo empty)"
+
           missing=0
-          if [ -z "$AEROMINDMAP_STORE_PASSWORD" ]; then
+          if [ -z "$CLEAN_STORE_PASSWORD" ]; then
             echo "::error::AERO_KEYSTORE_PASSWORD is empty."
             missing=1
           fi
-          if [ -z "$AEROMINDMAP_KEY_ALIAS" ]; then
+          if [ -z "$CLEAN_KEY_ALIAS" ]; then
             echo "::error::AERO_KEY_ALIAS is empty."
             missing=1
           fi
-          if [ -z "$AEROMINDMAP_KEY_PASSWORD" ]; then
+          if [ -z "$CLEAN_KEY_PASSWORD" ]; then
             echo "::error::AERO_KEY_PASSWORD is empty."
             missing=1
           fi
@@ -174,6 +228,10 @@ jobs:
             echo "::error::Decoded keystore not found at $AEROMINDMAP_KEYSTORE_PATH."
             exit 1
           fi
+
+          export AEROMINDMAP_KEY_ALIAS="$CLEAN_KEY_ALIAS"
+          export AEROMINDMAP_STORE_PASSWORD="$CLEAN_STORE_PASSWORD"
+          export AEROMINDMAP_KEY_PASSWORD="$CLEAN_KEY_PASSWORD"
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
