@@ -27,12 +27,17 @@ import {
 import {
   deleteDocument as dbDeleteDocument,
   deleteFolder as dbDeleteFolder,
+  deleteVersion,
+  deleteVersions,
   getSettings,
+  getVersion,
   listDocuments,
   listFolders,
+  listVersions,
   putDocument,
   putFolder,
   putSettings,
+  putVersion,
 } from './db'
 
 export const THEMES = [
@@ -392,6 +397,7 @@ export async function removeFolder(id) {
     await Promise.all([
       ...[...ids].map((folderId) => dbDeleteFolder(folderId)),
       ...docIds.map((docId) => dbDeleteDocument(docId)),
+      ...docIds.map((docId) => deleteVersions(docId)),
     ])
   }
 
@@ -423,9 +429,73 @@ export function folderItems(folderId = state.folderId) {
 
 /* ------------------------------ 文档 ------------------------------ */
 
+function versionSignature(doc) {
+  const copy = snapshotDoc(doc)
+  delete copy.updatedAt
+  delete copy.savedAt
+  return JSON.stringify(copy)
+}
+
+async function cacheVersionSnapshot(snapshot) {
+  try {
+    const versions = await listVersions(snapshot.id)
+    const signature = versionSignature(snapshot)
+    if (versions[0]?.snapshot && versionSignature(versions[0].snapshot) === signature) return
+    await putVersion({
+      id: uid('ver'),
+      docId: snapshot.id,
+      createdAt: Date.now(),
+      title: snapshot.title || '未命名导图',
+      nodeCount: countNodes(snapshot.root),
+      snapshot,
+    })
+    const next = await listVersions(snapshot.id)
+    await Promise.all(next.slice(3).map((version) => deleteVersion(version.id)))
+  } catch {
+    /* 历史版本属于缓存，写入失败不影响文档打开 */
+  }
+}
+
+let versionQueue = Promise.resolve()
+
+function scheduleVersionCache(doc) {
+  const snapshot = snapshotDoc(doc)
+  versionQueue = versionQueue.then(() => cacheVersionSnapshot(snapshot)).catch(() => {})
+}
+
+export async function getDocumentVersions(docId = state.doc?.id) {
+  if (!docId) return []
+  const versions = await listVersions(docId)
+  return versions.map(({ snapshot, ...meta }) => meta)
+}
+
+export async function restoreDocumentVersion(versionId) {
+  const version = await getVersion(versionId)
+  if (!version?.snapshot || !state.doc || version.docId !== state.doc.id) return null
+  const current = state.doc
+  const restored = normalizeDocument(snapshotDoc(version.snapshot))
+  restored.id = current.id
+  restored.folderId = current.folderId
+  restored.updatedAt = Date.now()
+  replaceDoc(restored)
+  state.editorMode = restored.mode === 'outline' ? 'outline' : 'map'
+  state.selectedId = restored.root.id
+  state.editingId = null
+  state.history.length = 0
+  state.future.length = 0
+  try {
+    await putDocument(snapshotDoc(restored))
+  } catch {
+    /* 内存已恢复，写入失败时等待下一次自动保存 */
+  }
+  return restored
+}
+
 export function openDocument(id, options = {}) {
   const doc = state.docs.find((item) => item.id === id)
   if (!doc) return
+  // 打开前把当前内容留作历史版本；最多保留最近 3 个。
+  scheduleVersionCache(doc)
   state.doc = doc
   // 打开已有文档默认只读；新建文档由 createNewDocument 显式传入可编辑。
   state.readOnly = options.readOnly !== undefined ? !!options.readOnly : true
@@ -464,8 +534,8 @@ export async function createNewDocument(title = '未命名导图', options = {})
   } catch {
     /* ignore */
   }
-  // 新建文档直接进入编辑状态。
-  openDocument(doc.id, { readOnly: false })
+  // 新建文档默认直接进入编辑；批量导入可显式保持留在文件列表。
+  if (options.open !== false) openDocument(doc.id, { readOnly: false })
   return doc
 }
 
@@ -690,6 +760,11 @@ export async function moveDocument(id, folderId) {
 
 export async function removeDocument(id) {
   if (storageReady) await dbDeleteDocument(id)
+  try {
+    await deleteVersions(id)
+  } catch {
+    /* 历史版本清理失败不影响删除文档 */
+  }
   state.docs = state.docs.filter((item) => item.id !== id)
   if (state.doc?.id === id) {
     state.doc = null

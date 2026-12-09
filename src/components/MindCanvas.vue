@@ -66,14 +66,15 @@ let panState = null
 let pinchState = null
 let viewAnimation = 0
 let viewAnimationDone = null
-let longPressTimer = null
-let longPressStart = null
 // 双指手势的统一起点快照：进入捏合时用来还原被首指误选中的节点。
 let gestureSelection = null
 let pinched = false
 let tapCenterTimer = null
 let lastTap = { id: null, at: 0 }
 let nodeTap = null
+let nodeLongPressTimer = null
+let longPressConsumed = false
+let suppressBackgroundDblClickUntil = 0
 let backgroundTap = null
 let suppressEditorBlur = false
 let renamePendingId = null
@@ -903,20 +904,59 @@ function scheduleTapCenter(node) {
   tapCenterTimer = setTimeout(() => {
     tapCenterTimer = null
     focusNode(node)
-  }, 290)
+  }, NODE_TAP_CENTER_DELAY)
 }
 
-function cancelLongPressTimer() {
-  if (longPressTimer) {
-    clearTimeout(longPressTimer)
-    longPressTimer = null
+/** 点击在松手时结算：延迟居中，避免第一下就把节点移走导致第二下点空。 */
+function handleNodeTap(node) {
+  const now = performance.now()
+  if (lastTap.id === node.id && now - lastTap.at < NODE_DOUBLE_TAP_MS) {
+    lastTap = { id: null, at: 0 }
+    clearTapCenter()
+    suppressBackgroundDblClickUntil = now + 600
+    startRename(node)
+    return
   }
+  lastTap = { id: node.id, at: now }
+  select(node.id)
+  scheduleTapCenter(node)
+}
+
+function onNodeDoubleClick(node) {
+  suppressBackgroundDblClickUntil = performance.now() + 600
+  startRename(node)
 }
 
 function cancelLongPress() {
-  cancelLongPressTimer()
   clearTouchDragTimer()
-  longPressStart = null
+}
+
+function clearNodeLongPress() {
+  if (nodeLongPressTimer) {
+    clearTimeout(nodeLongPressTimer)
+    nodeLongPressTimer = null
+  }
+}
+
+/** 编辑态按住不动到阈值：立刻结束可能已开始的拖动，并打开节点菜单。 */
+function armNodeLongPress(node) {
+  clearNodeLongPress()
+  nodeLongPressTimer = setTimeout(() => {
+    nodeLongPressTimer = null
+    if (pinched || !nodeTap || nodeTap.node.id !== node.id) return
+    const drag = dragState.value
+    if (drag && drag.maxDistance >= NODE_LONG_PRESS_MAX_MOVE) return
+    const x = dragPointer?.clientX ?? nodeTap.x
+    const y = dragPointer?.clientY ?? nodeTap.y
+    // Android 触屏长按常伴随轻微位移，可能已经创建拖动态；长按成立时必须立即丢弃拖动。
+    if (drag) endDragState()
+    nodeTap = null
+    longPressConsumed = true
+    lastTap = { id: null, at: 0 }
+    clearTapCenter()
+    select(node.id)
+    openNodeMenu(x, y, node)
+  }, NODE_LONG_PRESS_MS)
 }
 
 function openNodeMenu(clientX, clientY, node) {
@@ -945,7 +985,11 @@ function scenePoint(event) {
 
 const DRAG_START_MOUSE = 4
 const DRAG_START_TOUCH = 6
-const TOUCH_DRAG_HOLD = 120
+const NODE_TAP_MAX_MOVE = 8
+const NODE_DOUBLE_TAP_MS = 360
+const NODE_TAP_CENTER_DELAY = 360
+const NODE_LONG_PRESS_MS = 350
+const NODE_LONG_PRESS_MAX_MOVE = 14
 const SNAP_DISTANCE = 84
 const AUTO_SCROLL_EDGE = 60
 const AUTO_SCROLL_SPEED = 18
@@ -1078,6 +1122,8 @@ function startNodeDrag(event, info) {
   clearTapCenter()
   cancelViewAnimation()
   closeNodeMenu()
+  lastTap = { id: null, at: 0 }
+  const press = nodeTap
   const { blocked, slots } = buildDropSlots(node.id)
   dragState.value = {
     id: node.id,
@@ -1087,17 +1133,24 @@ function startNodeDrag(event, info) {
     x: node.x,
     y: node.y,
     origin: { x: node.x, y: node.y, w: node.w, h: node.h },
+    startClientX: press?.x ?? event.clientX,
+    startClientY: press?.y ?? event.clientY,
+    maxDistance: press
+      ? Math.hypot(event.clientX - press.x, event.clientY - press.y)
+      : 0,
     blocked,
     slots,
     hover: null,
     flying: false,
   }
   dragPointer = { clientX: event.clientX, clientY: event.clientY }
+  if (dragState.value.maxDistance >= NODE_LONG_PRESS_MAX_MOVE) clearNodeLongPress()
   document.body.classList.add('node-dragging')
   isPanning.value = false
   panState = null
   pointers.clear()
   nodeTap = null
+  clearNodeLongPress()
   refreshDragFromPointer()
   startAutoScroll()
 }
@@ -1124,6 +1177,12 @@ function refreshDragFromPointer() {
 function updateNodeDrag(event) {
   const drag = dragState.value
   if (!drag || drag.flying) return
+  const travel = Math.hypot(
+    event.clientX - drag.startClientX,
+    event.clientY - drag.startClientY
+  )
+  if (travel > drag.maxDistance) drag.maxDistance = travel
+  if (drag.maxDistance >= NODE_LONG_PRESS_MAX_MOVE) clearNodeLongPress()
   dragPointer = { clientX: event.clientX, clientY: event.clientY }
   refreshDragFromPointer()
 }
@@ -1241,21 +1300,24 @@ function onNodePointerDown(event, node) {
   if (event.pointerType === 'mouse' && event.button !== 0) return
   // 双指手势进行中（或第二指已落下）时不选中、不弹菜单、不进入拖动。
   if (pinched || pointers.size >= 2) return
+
   if (state.readOnly) {
     clearTapCenter()
+    clearNodeLongPress()
     closeNodeMenu()
     selectedRelation.value = null
     select(node.id)
-    // 只读下仍保留双击进编辑：第一次点击选中，第二次先解除只读再进入编辑。
-    const now = performance.now()
-    if (lastTap.id === node.id && now - lastTap.at < 320) {
-      lastTap = { id: null, at: 0 }
-      startRename(node)
-      return
+    nodeTap = {
+      node,
+      x: event.clientX,
+      y: event.clientY,
+      at: performance.now(),
+      pointerId: event.pointerId,
+      readOnly: true,
     }
-    lastTap = { id: node.id, at: now }
     return
   }
+
   clearTapCenter()
   if (renamePendingId && renamePendingId !== node.id) cancelPendingRename()
   if (cellEdit.value) commitCellEdit()
@@ -1272,43 +1334,18 @@ function onNodePointerDown(event, node) {
   if (state.editingId && state.editingId !== node.id) commitEdit()
   closeNodeMenu()
   selectedRelation.value = null
-  const wasSelected = state.selectedId === node.id
   select(node.id)
   cancelLongPress()
-  const now = performance.now()
-  if (lastTap.id === node.id && now - lastTap.at < 320) {
-    lastTap = { id: null, at: 0 }
-    clearTapCenter()
-    startRename(node)
-    return
-  }
-  lastTap = { id: node.id, at: now }
+  // 按下即进入待移动状态：移动超过阈值立即拖动，无需等待长按计时。
   nodeTap = {
     node,
-    wasSelected,
     x: event.clientX,
     y: event.clientY,
     at: performance.now(),
     pointerId: event.pointerId,
+    readOnly: false,
   }
-  longPressStart = {
-    x: event.clientX,
-    y: event.clientY,
-    node,
-    pointerId: event.pointerId,
-    at: performance.now(),
-  }
-  // 长按：无位移且达到时长 → 打开菜单并结束本次按压；有位移则转为拖动（见全局 pointermove）。
-  clearTouchDragTimer()
-  longPressTimer = setTimeout(() => {
-    longPressTimer = null
-    nodeTap = null
-    clearTapCenter()
-    if (!longPressStart || dragState.value || pinched) return
-    const info = longPressStart
-    longPressStart = null
-    openNodeMenu(info.x, info.y, info.node)
-  }, 500)
+  armNodeLongPress(node)
 }
 
 function onNodeContextMenu(event, node) {
@@ -1332,23 +1369,32 @@ function onGlobalPointerMove(event) {
     updateNodeDrag(event)
     return
   }
-  if (!longPressStart) return
+  if (!nodeTap || event.pointerId !== nodeTap.pointerId) return
   const touch = event.pointerType !== 'mouse'
   const threshold = touch ? DRAG_START_TOUCH : DRAG_START_MOUSE
-  const dx = Math.abs(event.clientX - longPressStart.x)
-  const dy = Math.abs(event.clientY - longPressStart.y)
+  const dx = Math.abs(event.clientX - nodeTap.x)
+  const dy = Math.abs(event.clientY - nodeTap.y)
   if (Math.max(dx, dy) < threshold) return
-  // 位移超过阈值才转为拖动；长按菜单会被收起。
-  startNodeDrag(event, longPressStart)
+  // 只读下节点不可移动；编辑态一移动就进入拖动，不再等待长按计时。
+  if (state.readOnly) return
+  startNodeDrag(event, { node: nodeTap.node })
 }
 
 function onGlobalPointerUp(event) {
   clearTouchDragTimer()
+  if (longPressConsumed) {
+    // 长按菜单已经在按住期间打开：这次松手不再居中、不再提交拖动。
+    longPressConsumed = false
+    clearNodeLongPress()
+    nodeTap = null
+    cancelLongPress()
+    return
+  }
+  clearNodeLongPress()
   // 捏合结束：吞掉所有点击/选中副作用，等所有手指离开后再复位标记。
   if (pinched) {
     if (pointers.size === 0) pinched = false
     nodeTap = null
-    longPressStart = null
     cancelLongPress()
     return
   }
@@ -1358,15 +1404,34 @@ function onGlobalPointerUp(event) {
     return
   }
   if (dragState.value) {
-    finishNodeDrag(event?.type === 'pointercancel')
+    const drag = dragState.value
+    const cancelled = event?.type === 'pointercancel'
+    // 已进入移动状态但松手时几乎没有位移：退出移动，按长按打开菜单。
+    if (!cancelled && drag.maxDistance < NODE_LONG_PRESS_MAX_MOVE) {
+      const node = drag.node
+      endDragState()
+      select(node.id)
+      lastTap = { id: null, at: 0 }
+      openNodeMenu(event.clientX, event.clientY, node)
+    } else {
+      finishNodeDrag(cancelled)
+    }
     return
   }
   if (nodeTap && event?.pointerId === nodeTap.pointerId) {
     const moved =
-      Math.abs(event.clientX - nodeTap.x) > 8 || Math.abs(event.clientY - nodeTap.y) > 8
-    if (!moved && event?.type !== 'pointercancel' && performance.now() - nodeTap.at < 500) {
-      if (nodeTap.wasSelected && !state.editingId) startRename(nodeTap.node)
-      else scheduleTapCenter(nodeTap.node)
+      Math.abs(event.clientX - nodeTap.x) > NODE_TAP_MAX_MOVE ||
+      Math.abs(event.clientY - nodeTap.y) > NODE_TAP_MAX_MOVE
+    if (!moved && event?.type !== 'pointercancel') {
+      if (!nodeTap.readOnly && performance.now() - nodeTap.at >= NODE_LONG_PRESS_MS) {
+        // 编辑态按住后松手：位移不足按长按处理。
+        lastTap = { id: null, at: 0 }
+        clearTapCenter()
+        select(nodeTap.node.id)
+        openNodeMenu(event.clientX, event.clientY, nodeTap.node)
+      } else {
+        handleNodeTap(nodeTap.node)
+      }
     }
     nodeTap = null
   }
@@ -1444,6 +1509,8 @@ function onCanvasPointerDown(event) {
     closeNodeMenu()
     stopAutoScroll()
     nodeTap = null
+    longPressConsumed = false
+    clearNodeLongPress()
     backgroundTap = null
     // 双指手势结束后不应把首指残留的点击误判成双击。
     lastTap = { id: null, at: 0 }
@@ -1460,6 +1527,8 @@ function onBackgroundPointerDown(event) {
   // 捏合中的后续手指不再执行选中/空白点击逻辑。
   if (pinched) return
   cancelPendingRename()
+  clearNodeLongPress()
+  longPressConsumed = false
   const editing = !!state.editingId || !!cellEdit.value
   // 编辑态下先不退出：拖动视图保持编辑，只有空白处点击（未拖动）才退出。
   backgroundTap = editing
@@ -1484,6 +1553,9 @@ function onBackgroundDoubleClick(event) {
   const target = event.target
   const onBlank = target === svg.value || target?.classList?.contains('canvas-bg')
   if (!onBlank) return
+  // 节点双击进入编辑时，浏览器可能在编辑器出现后又向画布补发一次 dblclick；
+  // 这不是“双击空白”，不能把刚进入的编辑态打回只读。
+  if (performance.now() < suppressBackgroundDblClickUntil || renamePendingId) return
   // 双击空白：若正在编辑先提交并收起浮层，然后统一回到只读模式。
   if (state.editingId || cellEdit.value) exitEditingFromBlank()
   setReadOnly(true)
@@ -1631,8 +1703,28 @@ function zoomOut() {
   applyZoomAt(wrap.value.clientWidth / 2, wrap.value.clientHeight / 2, 1 / 1.22)
 }
 
-function fitView() {
-  const el = wrap.value
+/** 返回键优先关闭画布内的临时浮层/编辑态；返回 true 表示已消费。 */
+function handleBack() {
+  if (menu.visible) {
+    closeNodeMenu()
+    return true
+  }
+  if (relationFrom.value) {
+    cancelRelation()
+    return true
+  }
+  if (cellEdit.value) {
+    commitCellEdit()
+    return true
+  }
+  if (state.editingId) {
+    commitEdit()
+    return true
+  }
+  return false
+}
+
+function fitView() {  const el = wrap.value
   if (!el) return
   commitTransientView()
   cancelViewAnimation()
@@ -1675,22 +1767,27 @@ function cancelPendingRename() {
 
 async function startRename(node) {
   if (!node) return
-  // 只读下双击节点先解除只读，再进入该节点编辑。
-  if (state.readOnly) setReadOnly(false)
   const id = node.id
   if (state.editingId === id || renamePendingId === id) return
+  // 只读下双击节点先解除只读，再进入该节点编辑。
+  if (state.readOnly) setReadOnly(false)
   if (state.editingId) commitEdit()
   clearTapCenter()
   if (cellEdit.value) commitCellEdit()
+  select(id)
   renamePendingId = id
   const token = ++renameToken
-  await nextTick()
-  const record = layout.value.byId.get(id) || node
-  await focusNode(record)
-  // 只校验这次重命名请求是否仍然有效；即使居中动画被手势打断，也照常进入编辑。
-  if (token !== renameToken || state.selectedId !== id) return
-  renamePendingId = null
-  beginEdit(id)
+  try {
+    await nextTick()
+    const record = layout.value.byId.get(id) || node
+    await focusNode(record)
+    // 只校验这次重命名请求是否仍然有效；即使居中动画被手势打断，也照常进入编辑。
+    if (token !== renameToken || state.selectedId !== id) return
+    beginEdit(id)
+  } finally {
+    // 任何提前返回都必须释放 pending，否则该节点之后会被永久挡住。
+    if (token === renameToken) renamePendingId = null
+  }
 }
 
 function paragraphBlockOf(target) {
@@ -2184,7 +2281,7 @@ function handleResizeFit() {
   setTimeout(() => fitView(), 120)
 }
 
-defineExpose({ fitView, zoomIn, zoomOut })
+defineExpose({ fitView, zoomIn, zoomOut, handleBack })
 </script>
 
 <template>
@@ -2288,7 +2385,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
           }"
           :transform="`translate(${node.x} ${node.y})`"
           @pointerdown.stop="onNodePointerDown($event, node)"
-          @dblclick.stop="startRename(node)"
+          @dblclick.stop="onNodeDoubleClick(node)"
           @contextmenu.prevent.stop="onNodeContextMenu($event, node)"
         >
           <rect
@@ -2470,7 +2567,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
           </g>
 
           <g
-            v-if="node.childCount"
+            v-if="node.childCount && node.collapsed"
             class="toggle"
             :transform="`translate(${toggleSide(node) * (node.w / 2 + 14)} 0)`"
             @pointerdown.stop
@@ -2484,7 +2581,7 @@ defineExpose({ fitView, zoomIn, zoomOut })
               stroke-width="1.4"
             />
             <path
-              :d="node.collapsed ? 'M-4 0h8M0 -4v8' : 'M-4 0h8'"
+              d="M-4 0h8M0 -4v8"
               fill="none"
               :stroke="node.depth === 0 ? 'var(--primary)' : branchColor(node)"
               stroke-width="1.6"

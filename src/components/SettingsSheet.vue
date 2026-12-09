@@ -1,12 +1,66 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import LayoutPreview from './LayoutPreview.vue'
 import { LAYOUT_OPTIONS } from '../model/layoutPresets'
-import { state } from '../store/mindmap'
+import { getDocumentVersions, restoreDocumentVersion, state } from '../store/mindmap'
 
 const emit = defineEmits(['close', 'export'])
 
 const docSettings = computed(() => state.doc?.settings || {})
+const historyOpen = ref(false)
+const versions = ref([])
+const versionsLoading = ref(false)
+const restoreConfirmId = ref('')
+const restoringId = ref('')
+const historyNotice = ref('')
+
+function formatVersionTime(timestamp) {
+  if (!timestamp) return ''
+  const date = new Date(timestamp)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+async function loadVersions() {
+  if (!state.doc?.id) return
+  versionsLoading.value = true
+  try {
+    versions.value = await getDocumentVersions(state.doc.id)
+  } catch {
+    versions.value = []
+  } finally {
+    versionsLoading.value = false
+  }
+}
+
+function toggleHistory() {
+  historyOpen.value = !historyOpen.value
+  restoreConfirmId.value = ''
+  historyNotice.value = ''
+  if (historyOpen.value) loadVersions()
+}
+
+async function restoreVersion(version) {
+  if (restoringId.value) return
+  if (restoreConfirmId.value !== version.id) {
+    restoreConfirmId.value = version.id
+    return
+  }
+  restoringId.value = version.id
+  historyNotice.value = ''
+  try {
+    const restored = await restoreDocumentVersion(version.id)
+    historyNotice.value = restored ? '已还原到该历史版本' : '还原失败，文件可能已切换'
+    restoreConfirmId.value = ''
+    await loadVersions()
+  } catch {
+    historyNotice.value = '还原失败，请重试'
+  } finally {
+    restoringId.value = ''
+  }
+}
+
+onMounted(loadVersions)
 
 function stepGap(key, delta) {
   const current = Number(docSettings.value[key]) || 0
@@ -167,6 +221,46 @@ const colorModeOptions = [
                 {{ option.label }}
               </button>
             </div>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <button class="setting-row entry-row" :aria-expanded="historyOpen" @click="toggleHistory">
+            <div class="row-text">
+              <span>历史版本</span>
+              <small>自动保留最近 3 个打开前版本</small>
+            </div>
+            <svg
+              class="entry-chevron"
+              :class="{ open: historyOpen }"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M9 5l7 7-7 7" />
+            </svg>
+          </button>
+          <div v-if="historyOpen" class="version-list">
+            <p v-if="versionsLoading" class="version-empty">正在读取历史版本…</p>
+            <p v-else-if="!versions.length" class="version-empty">暂无历史版本，再次打开该文件后会自动缓存。</p>
+            <div v-for="version in versions" :key="version.id" class="version-row">
+              <div class="version-meta">
+                <strong>{{ version.title || '未命名导图' }}</strong>
+                <small>{{ formatVersionTime(version.createdAt) }} · {{ version.nodeCount || 0 }} 个节点</small>
+              </div>
+              <button
+                class="ghost-btn version-restore"
+                :class="{ danger: restoreConfirmId === version.id }"
+                :disabled="!!restoringId"
+                @click="restoreVersion(version)"
+              >
+                {{ restoringId === version.id ? '还原中…' : restoreConfirmId === version.id ? '确认还原' : '还原' }}
+              </button>
+            </div>
+            <p v-if="historyNotice" class="version-notice">{{ historyNotice }}</p>
           </div>
         </div>
 

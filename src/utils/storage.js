@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core'
 import { Directory, Filesystem } from '@capacitor/filesystem'
+import { clearVersions, listAllVersions } from '../store/db'
 
 const encoder = new TextEncoder()
 
@@ -146,6 +147,15 @@ export async function scanStorage({ docs = [], folders = [], settings = {}, onPr
   report(70, '正在扫描缓存目录…')
   await yieldToUi()
   const cache = await scanNativeDirectory(Directory.Cache)
+  let versionBytes = 0
+  let versionCount = 0
+  try {
+    const versions = await listAllVersions()
+    versionCount = versions.length
+    versionBytes = versions.reduce((total, item) => total + jsonBytes(item), 0)
+  } catch {
+    /* 历史版本库不可用时按 0 处理 */
+  }
 
   report(88, '正在统计其他数据…')
   await yieldToUi()
@@ -169,15 +179,17 @@ export async function scanStorage({ docs = [], folders = [], settings = {}, onPr
   return {
     docsBytes,
     thumbBytes,
-    cacheBytes: cache.bytes,
+    cacheBytes: cache.bytes + versionBytes,
     otherBytes,
     appBytes: app.bytes,
     appNote: app.note,
     legacyKeys: legacyKeys.length,
     legacyBytes,
-    totalBytes: docsBytes + thumbBytes + cache.bytes + otherBytes,
+    totalBytes: docsBytes + thumbBytes + cache.bytes + versionBytes + otherBytes,
     docCount: docTotal,
-    cacheFiles: cache.files,
+    cacheFiles: cache.files + versionCount,
+    versionCount,
+    versionBytes,
   }
 }
 
@@ -188,10 +200,19 @@ export async function scanStorage({ docs = [], folders = [], settings = {}, onPr
 export async function clearAppCache() {
   let removedBytes = 0
   let removedFiles = 0
+  let removedVersions = 0
+  try {
+    const versions = await listAllVersions()
+    removedVersions = versions.length
+    removedBytes += versions.reduce((total, item) => total + jsonBytes(item), 0)
+    await clearVersions()
+  } catch {
+    /* 历史版本清理失败不影响其它缓存 */
+  }
   if (Capacitor.isNativePlatform()) {
     const before = await scanNativeDirectory(Directory.Cache)
     await clearNativeDirectory(Directory.Cache)
-    removedBytes = before.bytes
+    removedBytes += before.bytes
     removedFiles = before.files
   }
   let removedKeys = 0
@@ -203,5 +224,5 @@ export async function clearAppCache() {
       /* ignore */
     }
   }
-  return { removedBytes, removedFiles, removedKeys }
+  return { removedBytes, removedFiles, removedKeys, removedVersions }
 }

@@ -394,7 +394,6 @@ function removeLink() {
         class="tool-btn"
         title="居中显示"
         aria-label="居中显示"
-        :disabled="state.readOnly"
         @click="$emit('fit')"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">

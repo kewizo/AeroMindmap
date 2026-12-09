@@ -11,9 +11,10 @@ import BottomToolbar from './components/BottomToolbar.vue'
 import SettingsSheet from './components/SettingsSheet.vue'
 import ExportSheet from './components/ExportSheet.vue'
 import ShareSheet from './components/ShareSheet.vue'
-import { goHome, openFolder, settings, state, THEMES, withAlpha } from './store/mindmap'
+import { goHome, settings, state, THEMES, withAlpha } from './store/mindmap'
 
 const canvasRef = ref(null)
+const homeRef = ref(null)
 const showSettings = ref(false)
 const showExport = ref(false)
 const showShare = ref(false)
@@ -91,14 +92,13 @@ onMounted(async () => {
     backListener = await CapacitorApp.addListener('backButton', () => {
       if (closeOverlay()) return
       if (state.view !== 'home') {
+        // 导图内先关闭节点菜单/编辑态，再退回文件列表。
+        if (state.editorMode === 'map' && canvasRef.value?.handleBack?.()) return
         goHome()
         return
       }
-      if (state.folderId) {
-        const parentId = state.folders.find((folder) => folder.id === state.folderId)?.parentId || null
-        openFolder(parentId)
-        return
-      }
+      // 首页内部（文件夹、更多子页、弹窗）逐级返回，只有根页面才退出。
+      if (homeRef.value?.handleBack?.()) return
       CapacitorApp.exitApp()
     })
   } catch {
@@ -116,6 +116,7 @@ onBeforeUnmount(() => {
   <div class="app" :style="themeVars">
     <HomeView
       v-if="state.view === 'home'"
+      ref="homeRef"
       @open-export="showExport = true"
       @open-share="showShare = true"
     />

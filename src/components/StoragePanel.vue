@@ -27,7 +27,7 @@ const categories = computed(() => {
     },
     { key: 'docs', label: '文档', bytes: data.docsBytes, hint: `${data.docCount} 个导图` },
     { key: 'thumbs', label: '缩略图', bytes: data.thumbBytes, hint: '首页实时渲染，无落盘缓存' },
-    { key: 'cache', label: '缓存', bytes: data.cacheBytes, hint: `${data.cacheFiles} 个临时文件` },
+    { key: 'cache', label: '缓存', bytes: data.cacheBytes, hint: `${data.cacheFiles} 个缓存文件/历史版本` },
     { key: 'other', label: '其他', bytes: data.otherBytes, hint: '设置、文件夹、旧版遗留与临时文件' },
   ].map((item) => ({ ...item, ratio: Math.min(100, (item.bytes / total) * 100) }))
 })
@@ -68,6 +68,7 @@ async function clearCache() {
     await scan()
     const parts = []
     if (removed.removedFiles) parts.push(`${removed.removedFiles} 个缓存文件`)
+    if (removed.removedVersions) parts.push(`${removed.removedVersions} 个历史版本`)
     if (removed.removedKeys) parts.push(`${removed.removedKeys} 项旧版遗留`)
     notice.value = parts.length
       ? `已清理 ${parts.join('、')}，释放 ${formatBytes(removed.removedBytes)}`

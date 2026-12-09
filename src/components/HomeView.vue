@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import JSZip from 'jszip'
 import DocThumb from './DocThumb.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
 import FolderExportSheet from './FolderExportSheet.vue'
@@ -45,6 +46,8 @@ const deleting = ref(false)
 const deleteError = ref('')
 const importInput = ref(null)
 const xmindInput = ref(null)
+const zipInput = ref(null)
+const importReport = ref(null)
 const importError = ref('')
 const importing = ref(false)
 const folderExportItem = ref(null)
@@ -155,9 +158,183 @@ const moveSheetTitle = computed(() =>
 
 const moreTitle = computed(() => {
   if (morePage.value === 'storage') return '存储管理'
+  if (morePage.value === 'help') return '使用说明'
   if (morePage.value === 'about') return '关于'
   return ''
 })
+
+const helpOpen = reactive(new Set())
+const helpSections = [
+  {
+    key: 'browse',
+    title: '文件与新建',
+    items: [
+      '底部「文件 / 更多」切换主页功能。',
+      '右上角「新建」可创建导图、大纲或文件夹。',
+      '点击文件夹进入下一级；返回键或左上角返回上一级。',
+    ],
+  },
+  {
+    key: 'node',
+    title: '导图节点',
+    items: [
+      '单击节点：选中并居中显示。',
+      '双击节点：进入编辑状态；只读模式下第二次点击会解除只读。',
+      '双击判定窗口为 360ms，两下点击需在 360ms 内完成；节奏偏慢会按两次单击处理。',
+      '编辑态按住节点可拖动；按住后直接松开会打开节点菜单。',
+      '底部工具栏可新增节点、换行、荧光标记、收起分支和居中画布。',
+    ],
+  },
+  {
+    key: 'gesture',
+    title: '手势与画布',
+    items: [
+      '空白处拖动平移画布，双指捏合缩放。',
+      '只读模式下节点不可拖动，避免误操作。',
+      '双击空白画布会提交编辑并回到只读模式。',
+    ],
+  },
+  {
+    key: 'io',
+    title: '导入与导出',
+    items: [
+      '支持导入 Markdown、XMind 和 ZIP 压缩包。',
+      'ZIP 会按包内目录还原文件夹，并跳过无法识别的文件。',
+      '文档菜单和文档设置中可导出或分享当前导图。',
+    ],
+  },
+  {
+    key: 'cache',
+    title: '历史版本与缓存',
+    items: [
+      '打开文件前会自动保留最近 3 个历史版本。',
+      '在「文档设置 → 历史版本」中查看并还原。',
+      '历史版本属于缓存，「更多 → 存储管理 → 清理」会全部删除。',
+    ],
+  },
+  {
+    key: 'icons',
+    title: '图标说明',
+  },
+]
+
+// 图标说明复用界面实际使用的 SVG，保证与真实按钮一致。
+const iconHelpItems = [
+  {
+    icons: [
+      '<path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />',
+      '<circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none" />',
+    ],
+    text: '底部导航：切换文件列表与更多设置。',
+  },
+  {
+    icons: ['<path d="M12 5v14M5 12h14" />'],
+    text: '右上角新建：创建导图、大纲或文件夹。',
+  },
+  {
+    icons: [
+      '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" />',
+    ],
+    text: '文件卡片菜单：导出、移动、复制、详情、分享、重命名和删除。',
+  },
+  {
+    icons: ['<path d="M15 5l-7 7 7 7" />'],
+    text: '返回：回到上一级或上一页。',
+  },
+  {
+    icons: [
+      '<path d="M4 6h16M6.5 12h13M9 18h10" />',
+      '<circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" /><circle cx="5" cy="7" r="1.5" fill="currentColor" stroke="none" /><circle cx="5" cy="17" r="1.5" fill="currentColor" stroke="none" /><path d="M7 8.2l3 2.6M7 15.8l3-2.6" />',
+    ],
+    text: '视图切换：在导图与大纲之间切换。',
+  },
+  {
+    icons: [
+      '<path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H12" />',
+      '<path d="M15 14l5-5-5-5" /><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H12" />',
+    ],
+    text: '撤销 / 重做：回退或恢复最近一次修改。',
+  },
+  {
+    icons: [
+      '<path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z" /><path d="M13.5 6.5l3 3" />',
+      '<rect x="4.5" y="10" width="15" height="10" rx="2.5" /><path d="M8 10V7.5a4 4 0 0 1 8 0V10" />',
+    ],
+    text: '铅笔表示当前只读、点击进入编辑；锁形表示编辑中、点击切回只读。',
+  },
+  {
+    icons: [
+      '<circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />',
+    ],
+    text: '设置：打开文档设置。',
+  },
+  {
+    icons: [
+      '<rect x="2.5" y="8.5" width="7" height="7" rx="2" /><path d="M9.5 12h4.2M13.7 12l4.3-4.6M13.7 12l4.3 4.6" /><circle cx="19.5" cy="6.6" r="1.5" /><circle cx="19.5" cy="17.4" r="1.5" />',
+    ],
+    text: '新增分支：为选中节点添加子节点。',
+  },
+  {
+    icons: [
+      '<rect x="2.5" y="5" width="8" height="6" rx="2" /><rect x="13.5" y="5" width="8" height="6" rx="2" opacity="0.45" /><path d="M12 14v6M9 17h6" />',
+    ],
+    text: '新增同类：为选中节点添加同级节点。',
+  },
+  {
+    icons: ['<path d="M20 4v7a4 4 0 0 1-4 4H5" /><path d="M9 10l-5 5 5 5" />'],
+    text: '换行：在节点内插入换行。',
+  },
+  {
+    icons: [
+      '<path d="M4 20h16" stroke="#EAB308" /><path d="M8.2 16.2 16.5 8a2.1 2.1 0 0 1 3 3l-8.3 8.2H8.2Z" /><path d="M7 13h4" />',
+    ],
+    text: '荧光：为选中文字加黄色高亮。',
+  },
+  {
+    icons: [
+      '<rect x="4" y="4" width="6.6" height="6.6" rx="1.8" /><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.8" /><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.8" /><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.8" />',
+    ],
+    text: '图片 / 表格：调整选中节点的图片或表格。',
+  },
+  {
+    icons: ['<circle cx="12" cy="12" r="8.5" /><path d="M8 12h8" />'],
+    text: '收起 / 展开：收起或展开选中分支。',
+  },
+  {
+    icons: [
+      '<path d="M8 3.5H5.5a2 2 0 0 0-2 2V8M16 3.5h2.5a2 2 0 0 1 2 2V8M8 20.5H5.5a2 2 0 0 1-2-2V16M16 20.5h2.5a2 2 0 0 0 2-2V16" /><circle cx="12" cy="12" r="2.2" />',
+    ],
+    text: '居中：让整张导图适配画布。',
+  },
+  {
+    icons: ['<path d="M12 5v14M5 12h14" />'],
+    text: '底部工具栏 ＋：打开字间距、行间距和插入图片、表格、链接。',
+  },
+  {
+    icons: ['<circle cx="12" cy="12" r="8.5" /><path d="M8 12h8M12 8v8" />'],
+    text: '节点旁 ＋：分支被收起时出现，点击展开子节点。',
+  },
+]
+
+function openHelpPage() {
+  helpOpen.clear()
+  morePage.value = 'help'
+}
+
+function closeHelpPage() {
+  helpOpen.clear()
+  morePage.value = 'menu'
+}
+
+function goMoreMenu() {
+  if (morePage.value === 'help') closeHelpPage()
+  else morePage.value = 'menu'
+}
+
+function toggleHelp(key) {
+  if (helpOpen.has(key)) helpOpen.delete(key)
+  else helpOpen.add(key)
+}
 
 function itemKey(item) {
   return `${item.kind}-${item.id}`
@@ -523,6 +700,111 @@ async function onImportFile(event) {
   }
 }
 
+function triggerZipImport() {
+  importError.value = ''
+  zipInput.value?.click()
+}
+
+function zipBaseName(path) {
+  const name = String(path || '').split('/').pop() || ''
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(0, dot) : name
+}
+
+async function ensureZipFolder(segments, rootId, cache, stats) {
+  let parentId = rootId
+  let key = ''
+  for (const segment of segments) {
+    const name = String(segment || '').trim()
+    if (!name || name === '.' || name === '..') continue
+    key = key ? `${key}/${name}` : name
+    if (cache.has(key)) {
+      parentId = cache.get(key)
+      continue
+    }
+    let folder = state.folders.find(
+      (item) => (item.parentId || null) === (parentId || null) && item.title === name
+    )
+    if (!folder) {
+      folder = await createNewFolder(name, parentId)
+      stats.folders += 1
+    }
+    cache.set(key, folder.id)
+    parentId = folder.id
+  }
+  return parentId
+}
+
+async function onZipFile(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file || importing.value) return
+  importing.value = true
+  importError.value = ''
+  const report = { docs: 0, folders: 0, skipped: [], error: '' }
+  try {
+    const zip = await JSZip.loadAsync(await file.arrayBuffer())
+    const entries = Object.values(zip.files)
+      .filter((entry) => !entry.dir)
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    const folderCache = new Map()
+    for (const entry of entries) {
+      const path = String(entry.name || '').replace(/\\/g, '/')
+      const name = path.split('/').pop() || path
+      if (
+        path.startsWith('__MACOSX/') ||
+        path.includes('/__MACOSX/') ||
+        name === '.DS_Store' ||
+        name === 'Thumbs.db' ||
+        name.startsWith('._')
+      ) {
+        report.skipped.push({ name: path, reason: '系统或隐藏文件' })
+        continue
+      }
+      const parts = path.split('/')
+      const fileName = parts.pop() || ''
+      const lower = fileName.toLowerCase()
+      if (!lower.endsWith('.md') && !lower.endsWith('.xmind')) {
+        report.skipped.push({
+          name: path,
+          reason: lower.includes('.')
+            ? `不支持的文件类型（.${lower.split('.').pop()}）`
+            : '缺少可识别的扩展名',
+        })
+        continue
+      }
+      try {
+        const folderId = await ensureZipFolder(parts, state.folderId, folderCache, report)
+        if (lower.endsWith('.md')) {
+          const text = await entry.async('string')
+          const fallback = zipBaseName(fileName) || '导入的导图'
+          const { title, root } = parseMarkdown(text, fallback)
+          await createNewDocument(title, { root, folderId, open: false })
+        } else {
+          const result = await parseXmindFile({
+            name: fileName,
+            arrayBuffer: () => entry.async('arraybuffer'),
+          })
+          await createNewDocument(result.title, { root: result.root, folderId, open: false })
+        }
+        report.docs += 1
+      } catch (error) {
+        report.skipped.push({
+          name: path,
+          reason: error?.message || '文件解析失败',
+        })
+      }
+    }
+    showNewMenu.value = false
+    importReport.value = report
+  } catch (error) {
+    showNewMenu.value = false
+    importReport.value = { docs: 0, folders: 0, skipped: [], error: error?.message || '压缩包无法读取' }
+  } finally {
+    importing.value = false
+  }
+}
+
 function prepareMoveSheet() {
   closeMenu()
   moveError.value = ''
@@ -602,11 +884,76 @@ function renameFromMenu(item) {
   closeMenu()
   if (item) startRename(item)
 }
+
+/** 返回键按 Home 内部层级逐级消费；返回 false 时才允许退出应用。 */
+function handleBack() {
+  if (importReport.value) {
+    importReport.value = null
+    return true
+  }
+  if (menu.visible) {
+    closeMenu()
+    return true
+  }
+  if (showNewMenu.value) {
+    showNewMenu.value = false
+    return true
+  }
+  if (pendingDelete.value) {
+    cancelDelete()
+    return true
+  }
+  if (moveSheetOpen.value) {
+    closeMoveSheet()
+    return true
+  }
+  if (folderExportItem.value) {
+    folderExportItem.value = null
+    return true
+  }
+  if (detailItem.value) {
+    detailItem.value = null
+    return true
+  }
+  if (selectMode.value) {
+    exitSelection()
+    return true
+  }
+  if (tab.value === 'more') {
+    if (themeOpen.value) {
+      themeOpen.value = false
+      return true
+    }
+    if (appearanceOpen.value) {
+      appearanceOpen.value = false
+      return true
+    }
+    if (morePage.value !== 'menu') {
+      // 使用说明等子页面内，返回键先回更多首页，而不是先收起分类。
+      if (morePage.value === 'help') closeHelpPage()
+      else morePage.value = 'menu'
+      return true
+    }
+    if (helpOpen.size) {
+      helpOpen.clear()
+      return true
+    }
+    tab.value = 'files'
+    return true
+  }
+  if (state.folderId) {
+    openFolder(parentFolderId.value)
+    return true
+  }
+  return false
+}
+
+defineExpose({ handleBack })
 </script>
 
 <template>
   <div class="home">
-    <template v-if="tab === 'files'">
+    <div v-show="tab === 'files'" class="home-pane">
       <header v-if="!selectMode" class="home-head">
         <div class="home-brand">
           <span class="home-logo" aria-hidden="true">
@@ -641,6 +988,13 @@ function renameFromMenu(item) {
             accept=".xmind,application/vnd.xmind.workbook,application/zip"
             style="display: none"
             @change="onXmindFile"
+          />
+          <input
+            ref="zipInput"
+            type="file"
+            accept=".zip,application/zip,application/x-zip-compressed"
+            style="display: none"
+            @change="onZipFile"
           />
         </div>
       </header>
@@ -717,6 +1071,19 @@ function renameFromMenu(item) {
                 </span>
                 <span class="export-text">
                   <strong>导入 XMind{{ importing ? ' · 导入中…' : '' }}</strong>
+                </span>
+              </button>
+              <button class="export-item" :disabled="importing" @click="triggerZipImport">
+                <span class="export-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 4h9l5 5v11H5Z" />
+                    <path d="M14 4v5h5" />
+                    <path d="M9 12h2M13 12h2M9 16h2M13 16h2" />
+                    <path d="M11 7h2v3h-2Z" />
+                  </svg>
+                </span>
+                <span class="export-text">
+                  <strong>导入压缩包（ZIP）{{ importing ? ' · 导入中…' : '' }}</strong>
                 </span>
               </button>
               </div>
@@ -890,9 +1257,9 @@ function renameFromMenu(item) {
         <strong>{{ query ? '没有找到匹配内容' : '这里还是空的' }}</strong>
         <button v-if="!query" class="new-doc-btn" @click="showNewMenu = true">新建</button>
       </div>
-    </template>
+    </div>
 
-    <template v-else>
+    <div v-if="tab === 'more'" class="home-pane">
       <header class="home-head more-head">
         <template v-if="morePage === 'menu'">
           <div class="home-brand">
@@ -910,7 +1277,7 @@ function renameFromMenu(item) {
         </template>
         <template v-else>
           <div class="home-brand">
-            <button class="icon-btn back-btn" title="返回" aria-label="返回" @click="morePage = 'menu'">
+            <button class="icon-btn back-btn" title="返回" aria-label="返回" @click="goMoreMenu">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M15 5l-7 7 7 7" />
               </svg>
@@ -929,6 +1296,14 @@ function renameFromMenu(item) {
             @click="themeOpen = !themeOpen"
           >
             <div class="row-text">
+              <span class="row-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="8.5" />
+                  <circle cx="8.2" cy="9.8" r="1" fill="currentColor" stroke="none" />
+                  <circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none" />
+                  <circle cx="15.8" cy="9.8" r="1" fill="currentColor" stroke="none" />
+                </svg>
+              </span>
               <span>主题色</span>
             </div>
             <svg
@@ -972,6 +1347,12 @@ function renameFromMenu(item) {
             @click="appearanceOpen = !appearanceOpen"
           >
             <div class="row-text">
+              <span class="row-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="3.8" />
+                  <path d="M12 3.2v2M12 18.8v2M3.2 12h2M18.8 12h2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4" />
+                </svg>
+              </span>
               <span>外观</span>
             </div>
             <svg
@@ -1015,7 +1396,31 @@ function renameFromMenu(item) {
         <div class="settings-group">
           <button class="setting-row entry-row" @click="morePage = 'storage'">
             <div class="row-text">
+              <span class="row-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <ellipse cx="12" cy="6" rx="7.5" ry="3" />
+                  <path d="M4.5 6v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6" />
+                  <path d="M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6" />
+                </svg>
+              </span>
               <span>存储管理</span>
+            </div>
+            <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 5l7 7-7 7" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="settings-group">
+          <button class="setting-row entry-row" @click="openHelpPage">
+            <div class="row-text">
+              <span class="row-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 6.5C10.4 5.2 8.2 4.5 5.5 4.5H4v13h1.5c2.7 0 4.9.7 6.5 2 1.6-1.3 3.8-2 6.5-2H20v-13h-1.5c-2.7 0-4.9.7-6.5 2Z" />
+                  <path d="M12 6.5v13" />
+                </svg>
+              </span>
+              <span>使用说明</span>
             </div>
             <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M9 5l7 7-7 7" />
@@ -1026,6 +1431,13 @@ function renameFromMenu(item) {
         <div class="settings-group">
           <button class="setting-row entry-row" @click="morePage = 'about'">
             <div class="row-text">
+              <span class="row-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="8.5" />
+                  <path d="M12 11v5.5" />
+                  <circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none" />
+                </svg>
+              </span>
               <span>关于</span>
             </div>
             <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -1037,6 +1449,55 @@ function renameFromMenu(item) {
 
       <div v-else-if="morePage === 'storage'" class="more-settings">
         <StoragePanel />
+      </div>
+
+      <div v-else-if="morePage === 'help'" class="more-settings">
+        <div v-for="section in helpSections" :key="section.key" class="settings-group">
+          <button
+            class="setting-row entry-row"
+            :aria-expanded="helpOpen.has(section.key)"
+            @click="toggleHelp(section.key)"
+          >
+            <div class="row-text">
+              <span>{{ section.title }}</span>
+            </div>
+            <svg
+              class="entry-chevron"
+              :class="{ open: helpOpen.has(section.key) }"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M9 5l7 7-7 7" />
+            </svg>
+          </button>
+          <div v-show="helpOpen.has(section.key)" class="help-content">
+            <div v-if="section.key === 'icons'" class="help-icon-list">
+              <div v-for="(item, index) in iconHelpItems" :key="index" class="help-icon-row">
+                <span class="help-icon-glyphs" aria-hidden="true">
+                  <svg
+                    v-for="(glyph, glyphIndex) in item.icons"
+                    :key="glyphIndex"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.7"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    v-html="glyph"
+                  ></svg>
+                </span>
+                <span class="help-icon-text">{{ item.text }}</span>
+              </div>
+            </div>
+            <ul v-else>
+              <li v-for="(item, index) in section.items" :key="index">{{ item }}</li>
+            </ul>
+          </div>
+        </div>
       </div>
 
       <div v-else class="more-settings">
@@ -1071,7 +1532,7 @@ function renameFromMenu(item) {
           <p>已核查：导出文件只写入应用私有缓存目录用于系统分享，不会写入相册或公共下载目录；临时文件可在「存储管理」中清理。</p>
         </div>
       </div>
-    </template>
+    </div>
   </div>
 
   <div v-if="selectMode" class="select-actions" role="toolbar" aria-label="批量操作">
@@ -1101,6 +1562,39 @@ function renameFromMenu(item) {
       <span>更多</span>
     </button>
   </nav>
+
+  <div v-if="importReport" class="sheet-mask" @click.self="importReport = null">
+    <section class="settings-sheet import-report" role="dialog" aria-label="压缩包导入结果">
+      <div class="sheet-grabber"></div>
+      <header class="sheet-head">
+        <h2>导入结果</h2>
+        <button class="icon-btn" aria-label="关闭导入结果" @click="importReport = null">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      </header>
+      <div class="sheet-body">
+        <div v-if="importReport.error" class="export-status error">{{ importReport.error }}</div>
+        <template v-else>
+          <div class="import-report-summary">
+            成功导入 <strong>{{ importReport.docs }}</strong> 个文档、<strong>{{ importReport.folders }}</strong> 个文件夹
+          </div>
+          <div v-if="importReport.skipped.length" class="import-report-skipped">
+            <div class="settings-label">跳过 {{ importReport.skipped.length }} 项</div>
+            <ul class="import-report-list">
+              <li v-for="(item, index) in importReport.skipped" :key="`${item.name}-${index}`">
+                <span>{{ item.name }}</span>
+                <small>{{ item.reason }}</small>
+              </li>
+            </ul>
+          </div>
+          <p v-else class="import-report-ok">没有跳过文件。</p>
+        </template>
+        <button class="ghost-btn primary import-report-close" @click="importReport = null">完成</button>
+      </div>
+    </section>
+  </div>
 
   <div v-if="menu.visible" class="popover-mask" @click="closeMenu"></div>
   <div v-if="menu.visible && menu.item" class="item-menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop>

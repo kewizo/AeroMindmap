@@ -1066,9 +1066,30 @@ body.node-dragging .mind-svg {
 
 .more-settings .setting-row.entry-row .row-text {
   flex: 1;
-  align-items: flex-start;
-  justify-content: center;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
   text-align: left;
+}
+
+/* 更多页栏目行首图标：线性风格，尺寸贴合行高，不改变原有行距 */
+.row-icon {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--muted);
+}
+
+.row-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.more-settings .setting-row.entry-row .row-text .row-icon {
+  color: var(--muted);
 }
 
 .entry-chevron {
@@ -3864,3 +3885,145 @@ kbd {
   margin-bottom: 0;
 }
 
+
+/* 压缩包导入结果 */
+.import-report-summary {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--elevated);
+  color: var(--ink);
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+.import-report-summary strong {
+  color: var(--primary);
+}
+.import-report-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 42vh;
+  overflow-y: auto;
+}
+.import-report-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.import-report-list li:last-child {
+  border-bottom: none;
+}
+.import-report-list span {
+  font-size: 12.5px;
+  color: var(--ink);
+  word-break: break-all;
+}
+.import-report-list small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.import-report-ok {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.import-report-close {
+  width: 100%;
+  margin-top: 8px;
+}
+
+/* 文档历史版本 */
+.version-list {
+  padding-top: 4px;
+}
+.version-empty {
+  margin: 6px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.version-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.version-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.version-meta strong {
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.version-meta small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.version-restore {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.version-notice {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--primary);
+}
+
+/* 更多页使用说明 */
+.help-content {
+  padding: 2px 0 8px;
+}
+.help-content ul {
+  margin: 0;
+  padding: 0 0 0 18px;
+}
+.help-content li {
+  margin: 4px 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+/* 图标说明：左侧展示界面真实图标，颜色随主题变量切换 */
+.help-icon-list {
+  display: flex;
+  flex-direction: column;
+}
+.help-icon-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+.help-icon-glyphs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 38px;
+  flex: none;
+  color: var(--ink-2);
+}
+.help-icon-glyphs svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.help-icon-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
