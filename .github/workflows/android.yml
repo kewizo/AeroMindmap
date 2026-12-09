@@ -73,15 +73,73 @@ jobs:
         id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.AERO_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.AERO_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.AERO_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/aeromindmap-release.jks"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "Using release signing from repository secrets."
-          else
+          echo "AERO_KEYSTORE_BASE64: $([ -n "$KEYSTORE_BASE64" ] && echo present || echo empty)"
+          echo "AERO_KEYSTORE_PASSWORD: $([ -n "$KEYSTORE_PASSWORD" ] && echo present || echo empty)"
+          echo "AERO_KEY_ALIAS: $([ -n "$KEY_ALIAS" ] && echo present || echo empty)"
+          echo "AERO_KEY_PASSWORD: $([ -n "$KEY_PASSWORD" ] && echo present || echo empty)"
+
+          if [ -z "$KEYSTORE_BASE64" ]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Missing signing secrets. Falling back to an unsigned debug APK."
+            echo "::warning::Missing AERO_KEYSTORE_BASE64. Falling back to an unsigned debug APK."
+            exit 0
           fi
+
+          missing=0
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::AERO_KEYSTORE_PASSWORD is empty."
+            missing=1
+          fi
+          if [ -z "$KEY_ALIAS" ]; then
+            echo "::error::AERO_KEY_ALIAS is empty."
+            missing=1
+          fi
+          if [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::AERO_KEY_PASSWORD is empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::AERO_KEYSTORE_BASE64 is set but required signing secret(s) are missing."
+            exit 1
+          fi
+
+          KS="$RUNNER_TEMP/aeromindmap-release.jks"
+          CLEAN_BASE64="$(printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]')"
+          if [ -z "$CLEAN_BASE64" ]; then
+            echo "::error::AERO_KEYSTORE_BASE64 is empty after removing whitespace."
+            exit 1
+          fi
+          if ! printf '%s' "$CLEAN_BASE64" | base64 -d > "$KS" 2> "$RUNNER_TEMP/base64-decode.err"; then
+            echo "::error::AERO_KEYSTORE_BASE64 is not valid Base64."
+            sed -n '1,5p' "$RUNNER_TEMP/base64-decode.err"
+            exit 1
+          fi
+          if [ ! -s "$KS" ]; then
+            echo "::error::Decoded keystore is empty."
+            exit 1
+          fi
+          echo "Decoded keystore size: $(wc -c < "$KS") bytes"
+
+          if ! command -v keytool >/dev/null 2>&1; then
+            echo "::error::keytool not found; JDK setup failed."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" > "$RUNNER_TEMP/keystore-aliases.txt" 2>&1; then
+            echo "::error::keytool could not open the decoded keystore. AERO_KEYSTORE_PASSWORD may be wrong, or the Base64 content is not a keystore."
+            sed -n '1,20p' "$RUNNER_TEMP/keystore-aliases.txt"
+            exit 1
+          fi
+          echo "Keystore opened successfully. Aliases (compare with AERO_KEY_ALIAS):"
+          cat "$RUNNER_TEMP/keystore-aliases.txt"
+          if ! keytool -list -alias "$KEY_ALIAS" -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::AERO_KEY_ALIAS does not match any alias in the keystore."
+            exit 1
+          fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "Using release signing from repository secrets."
 
       - name: Build signed release APK
         if: steps.keystore.outputs.signed == 'true'
@@ -92,8 +150,28 @@ jobs:
           AEROMINDMAP_KEY_ALIAS: ${{ secrets.AERO_KEY_ALIAS }}
           AEROMINDMAP_KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
         run: |
-          if [ -z "$AEROMINDMAP_STORE_PASSWORD" ] || [ -z "$AEROMINDMAP_KEY_ALIAS" ] || [ -z "$AEROMINDMAP_KEY_PASSWORD" ]; then
-            echo "::error::AERO_KEYSTORE_BASE64 is set but AERO_KEYSTORE_PASSWORD / AERO_KEY_ALIAS / AERO_KEY_PASSWORD is missing."
+          echo "AERO_KEYSTORE_PASSWORD: $([ -n "$AEROMINDMAP_STORE_PASSWORD" ] && echo present || echo empty)"
+          echo "AERO_KEY_ALIAS: $([ -n "$AEROMINDMAP_KEY_ALIAS" ] && echo present || echo empty)"
+          echo "AERO_KEY_PASSWORD: $([ -n "$AEROMINDMAP_KEY_PASSWORD" ] && echo present || echo empty)"
+          missing=0
+          if [ -z "$AEROMINDMAP_STORE_PASSWORD" ]; then
+            echo "::error::AERO_KEYSTORE_PASSWORD is empty."
+            missing=1
+          fi
+          if [ -z "$AEROMINDMAP_KEY_ALIAS" ]; then
+            echo "::error::AERO_KEY_ALIAS is empty."
+            missing=1
+          fi
+          if [ -z "$AEROMINDMAP_KEY_PASSWORD" ]; then
+            echo "::error::AERO_KEY_PASSWORD is empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::AERO_KEYSTORE_BASE64 is set but required signing secret(s) are missing."
+            exit 1
+          fi
+          if [ ! -s "$AEROMINDMAP_KEYSTORE_PATH" ]; then
+            echo "::error::Decoded keystore not found at $AEROMINDMAP_KEYSTORE_PATH."
             exit 1
           fi
           chmod +x gradlew
