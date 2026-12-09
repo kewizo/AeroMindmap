@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import FormatBar from './FormatBar.vue'
 import OutlineRichEditor from './OutlineRichEditor.vue'
+import { t } from '../i18n'
 import {
   addChild,
   addSibling,
@@ -420,8 +421,8 @@ function linkStyle(row) {
         <button
           class="fmt-btn"
           :disabled="!canAddRow"
-          title="新增次级目录"
-          aria-label="新增次级目录"
+          :title="t('新增次级目录')"
+          :aria-label="t('新增次级目录')"
           @mousedown.prevent
           @click="addRow"
         >
@@ -431,8 +432,8 @@ function linkStyle(row) {
         </button>
         <button
           class="fmt-btn"
-          title="行内换行"
-          aria-label="行内换行"
+          :title="t('行内换行')"
+          :aria-label="t('行内换行')"
           @mousedown.prevent
           @click="insertSoftBreak()"
         >
@@ -443,8 +444,8 @@ function linkStyle(row) {
         </button>
         <button
           class="fmt-btn"
-          title="提升该节点目录"
-          aria-label="提升该节点目录"
+          :title="t('提升该节点目录')"
+          :aria-label="t('提升该节点目录')"
           :disabled="!selectedRow || selectedRow.depth < 2"
           @mousedown.prevent
           @click="raiseRow(selectedRow)"
@@ -456,8 +457,8 @@ function linkStyle(row) {
         </button>
         <button
           class="fmt-btn"
-          title="降低该节点目录"
-          aria-label="降低该节点目录"
+          :title="t('降低该节点目录')"
+          :aria-label="t('降低该节点目录')"
           :disabled="!selectedRow || !selectedRow.hasPrev"
           @mousedown.prevent
           @click="lowerRow(selectedRow)"
@@ -469,8 +470,8 @@ function linkStyle(row) {
         </button>
         <button
           class="fmt-btn"
-          title="插入图片或表格"
-          aria-label="插入图片或表格"
+          :title="t('插入图片或表格')"
+          :aria-label="t('插入图片或表格')"
           :disabled="!selectedRow"
           @mousedown.prevent
           @click="openMediaMenu"
@@ -516,15 +517,15 @@ function linkStyle(row) {
               @tab="onTabRow(row, $event)"
               @remove-empty="onEmptyBackspace(row)"
             />
-            <span v-if="row.node.link" class="outline-tag">链接</span>
+            <span v-if="row.node.link" class="outline-tag">{{ t('链接') }}</span>
           </div>
         </div>
         <button
           v-if="row.node.children?.length"
           class="outline-toggle"
           :class="{ collapsed: row.node.collapsed }"
-          :title="row.node.collapsed ? '展开子级' : '收起子级'"
-          :aria-label="row.node.collapsed ? '展开子级' : '收起子级'"
+          :title="row.node.collapsed ? t('展开子级') : t('收起子级')"
+          :aria-label="row.node.collapsed ? t('展开子级') : t('收起子级')"
           :aria-expanded="row.node.collapsed ? 'false' : 'true'"
           @mousedown.prevent
           @click.stop="toggleRow(row)"
@@ -551,14 +552,14 @@ function linkStyle(row) {
               <circle cx="8.5" cy="8.5" r="1.6" />
               <path d="M21 15.5l-4.5-4.5L7 20" />
             </svg>
-            <span>插入图片</span>
+            <span>{{ t('插入图片') }}</span>
           </button>
           <button class="more-action" role="menuitem" @click="chooseTable">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
               <path d="M3.5 9.5h17M3.5 14.5h17M9 4.5v15M15 4.5v15" />
             </svg>
-            <span>插入表格</span>
+            <span>{{ t('插入表格') }}</span>
           </button>
         </div>
       </div>
@@ -566,13 +567,13 @@ function linkStyle(row) {
 
     <Teleport to=".app">
       <div v-if="tablePickerOpen" class="table-picker-mask" @click.self="tablePickerOpen = false">
-        <section class="table-picker" role="dialog" aria-modal="true" aria-label="插入表格">
+        <section class="table-picker" role="dialog" aria-modal="true" :aria-label="t('插入表格')">
           <header>
-            <strong>插入表格</strong>
+            <strong>{{ t('插入表格') }}</strong>
           </header>
           <div class="table-picker-fields">
             <label>
-              <span>行数</span>
+              <span>{{ t('行数') }}</span>
               <input
                 v-model.number="tableRows"
                 type="number"
@@ -583,7 +584,7 @@ function linkStyle(row) {
               />
             </label>
             <label>
-              <span>列数</span>
+              <span>{{ t('列数') }}</span>
               <input
                 v-model.number="tableCols"
                 type="number"
@@ -594,10 +595,10 @@ function linkStyle(row) {
               />
             </label>
           </div>
-          <p class="table-picker-note">最多 10 × 10</p>
+          <p class="table-picker-note">{{ t('最多 10 × 10') }}</p>
           <footer>
-            <button class="ghost-btn" @click="tablePickerOpen = false">取消</button>
-            <button class="ghost-btn primary" @click="confirmTablePick">插入</button>
+            <button class="ghost-btn" @click="tablePickerOpen = false">{{ t('取消') }}</button>
+            <button class="ghost-btn primary" @click="confirmTablePick">{{ t('插入') }}</button>
           </footer>
         </section>
       </div>

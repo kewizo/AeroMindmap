@@ -4,6 +4,7 @@ import { Share } from '@capacitor/share'
 import { computeLayout, NODE_PAD_X, relationRoutes } from '../model/layout'
 import { richToMarkdown } from '../model/rich'
 import { settings, state, THEMES } from '../store/mindmap'
+import { t } from '../i18n'
 import { buildVectorPdfBase64 } from './pdf'
 import { buildXmindBlob } from './xmind'
 import { createZip } from './zip'
@@ -35,6 +36,14 @@ function safeFilename(extension) {
 
 function currentTheme() {
   return THEMES.find((item) => item.name === settings.theme) || THEMES[0]
+}
+
+// 仅 Web/PWA 的 iOS Safari 需要压低画布上限，原生包维持原行为。
+function isIOSWeb() {
+  if (Capacitor.isNativePlatform() || typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 }
 
 function layoutOptions(theme, doc = state.doc) {
@@ -285,7 +294,7 @@ function loadImage(src) {
   return new Promise((resolve, reject) => {
     const image = new Image()
     image.onload = () => resolve(image)
-    image.onerror = () => reject(new Error('导出图片渲染失败'))
+    image.onerror = () => reject(new Error(t('导出图片渲染失败')))
     image.src = src
   })
 }
@@ -296,14 +305,18 @@ async function renderToCanvas(scale = 3, doc = state.doc) {
   const url = URL.createObjectURL(blob)
   try {
     const image = await loadImage(url)
-    // 4096 在 3x/4x 时过早触发降采样；提高到 8192 并限制总像素，兼顾清晰度与移动端内存。
+    // iOS Safari 画布内存更紧：单边压到 4096、总像素约 1600 万，避免大图白屏或崩溃；
+    // 其它平台沿用 8192 / 2400 万的上限。
+    const iosWeb = isIOSWeb()
+    const maxSide = iosWeb ? 4096 : 8192
+    const maxPixels = iosWeb ? 16_000_000 : 24_000_000
     const ratio = Math.max(
       0.1,
       Math.min(
         Number(scale) || 1,
-        8192 / width,
-        8192 / height,
-        Math.sqrt(24_000_000 / (width * height))
+        maxSide / width,
+        maxSide / height,
+        Math.sqrt(maxPixels / (width * height))
       )
     )
     const canvas = document.createElement('canvas')
@@ -346,7 +359,7 @@ function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
-    reader.onerror = () => reject(new Error('压缩包读取失败'))
+    reader.onerror = () => reject(new Error(t('压缩包读取失败')))
     reader.readAsDataURL(blob)
   })
 }
@@ -392,7 +405,7 @@ async function saveFile({ filename, data, mime, base64 = false }) {
     await Share.share({
       title: filename,
       url: result.uri,
-      dialogTitle: '导出导图',
+      dialogTitle: t('导出导图'),
     })
     return
   }
@@ -417,7 +430,7 @@ async function shareGenerated({ filename, data, mime }) {
     await Share.share({
       title: filename,
       url: result.uri,
-      dialogTitle: '分享导图',
+      dialogTitle: t('分享导图'),
     })
     return { shared: true, downloaded: false }
   }
@@ -489,7 +502,7 @@ export async function exportTxt() {
 }
 
 export async function exportFolderZip({ folderName, docs, format, onProgress }) {
-  if (!docs || !docs.length) throw new Error('文件夹内没有可导出的文档')
+  if (!docs || !docs.length) throw new Error(t('文件夹内没有可导出的文档'))
   const encoder = new TextEncoder()
   const used = new Set()
   const entries = []

@@ -1,5 +1,6 @@
 import { computeLayout, NODE_PAD_X, relationRoutes } from '../model/layout'
 import { settings, state, THEMES } from '../store/mindmap'
+import { t } from '../i18n'
 
 const NODE_FILL = '#F6F7F9'
 const NODE_BORDER = 'rgba(23, 26, 43, 0.16)'
@@ -140,7 +141,7 @@ function loadImage(src) {
   return new Promise((resolve, reject) => {
     const image = new Image()
     image.onload = () => resolve(image)
-    image.onerror = () => reject(new Error('PDF 图片渲染失败'))
+    image.onerror = () => reject(new Error(t('PDF 图片渲染失败')))
     image.src = src
   })
 }

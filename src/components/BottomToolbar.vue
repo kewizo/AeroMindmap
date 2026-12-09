@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import NodeAdjustSheet from './NodeAdjustSheet.vue'
+import { t } from '../i18n'
 import {
   addChild,
   addSibling,
@@ -244,19 +245,19 @@ function removeLink() {
 
     <div v-if="moreOpen" ref="morePanel" class="more-popover" @pointerdown.stop>
       <div class="more-row">
-        <span>字间距</span>
+        <span>{{ t('字间距') }}</span>
         <div class="stepper">
-          <button :disabled="!selected" aria-label="减小字间距" @click="stepLetter(-1)">−</button>
+          <button :disabled="!selected" :aria-label="t('减小字间距')" @click="stepLetter(-1)">−</button>
           <em>{{ letterSpacing }}</em>
-          <button :disabled="!selected" aria-label="增大字间距" @click="stepLetter(1)">+</button>
+          <button :disabled="!selected" :aria-label="t('增大字间距')" @click="stepLetter(1)">+</button>
         </div>
       </div>
       <div class="more-row">
-        <span>行间距</span>
+        <span>{{ t('行间距') }}</span>
         <div class="stepper">
-          <button :disabled="!selected" aria-label="减小行间距" @click="stepLine(-0.1)">−</button>
+          <button :disabled="!selected" :aria-label="t('减小行间距')" @click="stepLine(-0.1)">−</button>
           <em>{{ lineSpacing.toFixed(1) }}</em>
-          <button :disabled="!selected" aria-label="增大行间距" @click="stepLine(0.1)">+</button>
+          <button :disabled="!selected" :aria-label="t('增大行间距')" @click="stepLine(0.1)">+</button>
         </div>
       </div>
       <div class="more-sep"></div>
@@ -267,21 +268,21 @@ function removeLink() {
             <circle cx="8.5" cy="8.5" r="1.6" />
             <path d="M21 15.5l-4.5-4.5L7 20" />
           </svg>
-          插入图片
+          {{ t('插入图片') }}
         </button>
         <button class="more-action" :disabled="!selected" @click="openTablePicker">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
             <path d="M3.5 9.5h17M3.5 14.5h17M9 4.5v15M15 4.5v15" />
           </svg>
-          插入表格
+          {{ t('插入表格') }}
         </button>
         <button class="more-action" :disabled="!selected" @click="insertLink">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M10 13a4.5 4.5 0 0 0 6.4 0l2.6-2.6a4.5 4.5 0 0 0-6.4-6.4L11.4 5.2" />
             <path d="M14 11a4.5 4.5 0 0 0-6.4 0L5 13.6a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2" />
           </svg>
-          插入链接
+          {{ t('插入链接') }}
         </button>
       </template>
       <template v-else>
@@ -293,19 +294,19 @@ function removeLink() {
           @keydown.enter.prevent="applyLink"
         />
         <div class="more-link-actions">
-          <button class="ghost-btn" @click="linkEditing = false">取消</button>
-          <button class="ghost-btn danger" @click="removeLink">移除</button>
-          <button class="ghost-btn primary" @click="applyLink">确定</button>
+          <button class="ghost-btn" @click="linkEditing = false">{{ t('取消') }}</button>
+          <button class="ghost-btn danger" @click="removeLink">{{ t('移除') }}</button>
+          <button class="ghost-btn primary" @click="applyLink">{{ t('确定') }}</button>
         </div>
       </template>
       <input ref="fileInput" type="file" accept="image/*" hidden @change="onImageChange" />
     </div>
 
-    <div class="bottom-toolbar" role="toolbar" aria-label="节点操作">
+    <div class="bottom-toolbar" role="toolbar" :aria-label="t('节点操作')">
       <button
         class="tool-btn"
-        title="新增分支"
-        aria-label="新增分支"
+        :title="t('新增分支')"
+        :aria-label="t('新增分支')"
         :disabled="state.readOnly"
         @click="addChild()"
       >
@@ -319,8 +320,8 @@ function removeLink() {
 
       <button
         class="tool-btn"
-        title="新增同类节点"
-        aria-label="新增同类节点"
+        :title="t('新增同类节点')"
+        :aria-label="t('新增同类节点')"
         :disabled="state.readOnly || !canSibling"
         @click="addSibling()"
       >
@@ -333,8 +334,8 @@ function removeLink() {
 
       <button
         class="tool-btn"
-        title="节点内换行"
-        aria-label="节点内换行"
+        :title="t('节点内换行')"
+        :aria-label="t('节点内换行')"
         :disabled="state.readOnly || !selected"
         @pointerdown.prevent="insertLineBreak"
       >
@@ -347,8 +348,8 @@ function removeLink() {
       <button
         class="tool-btn highlight-btn"
         :class="{ active: highlighted }"
-        :title="highlighted ? '取消荧光标记' : '荧光标记'"
-        :aria-label="highlighted ? '取消荧光标记' : '荧光标记'"
+        :title="highlighted ? t('取消荧光标记') : t('荧光标记')"
+        :aria-label="highlighted ? t('取消荧光标记') : t('荧光标记')"
         :aria-pressed="highlighted"
         :disabled="state.readOnly || !selected"
         @pointerdown.prevent="captureLiveSelection"
@@ -363,8 +364,8 @@ function removeLink() {
 
       <button
         class="tool-btn tool-char-btn"
-        title="调整图片或表格"
-        aria-label="调整图片或表格"
+        :title="t('调整图片或表格')"
+        :aria-label="t('调整图片或表格')"
         :disabled="state.readOnly || !canAdjust"
         @click="adjustOpen = true"
       >
@@ -378,8 +379,8 @@ function removeLink() {
 
       <button
         class="tool-btn"
-        :title="selected?.collapsed ? '展开分支' : '收起分支'"
-        aria-label="收起或展开"
+        :title="selected?.collapsed ? t('展开分支') : t('收起分支')"
+        :aria-label="t('收起或展开')"
         :disabled="!hasChildren"
         @click="toggleCollapse()"
       >
@@ -392,8 +393,8 @@ function removeLink() {
 
       <button
         class="tool-btn"
-        title="居中显示"
-        aria-label="居中显示"
+        :title="t('居中显示')"
+        :aria-label="t('居中显示')"
         @click="$emit('fit')"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -406,8 +407,8 @@ function removeLink() {
         ref="moreBtn"
         class="tool-btn more-btn"
         :class="{ active: moreOpen }"
-        title="更多"
-        aria-label="更多"
+        :title="t('更多')"
+        :aria-label="t('更多')"
         :disabled="state.readOnly"
         @click="toggleMore"
       >
@@ -419,13 +420,13 @@ function removeLink() {
 
     <Teleport to=".app">
       <div v-if="tablePickerOpen" class="table-picker-mask" @click.self="tablePickerOpen = false">
-        <section class="table-picker" role="dialog" aria-modal="true" aria-label="插入表格">
+        <section class="table-picker" role="dialog" aria-modal="true" :aria-label="t('插入表格')">
           <header>
-            <strong>插入表格</strong>
+            <strong>{{ t('插入表格') }}</strong>
           </header>
           <div class="table-picker-fields">
             <label>
-              <span>行数</span>
+              <span>{{ t('行数') }}</span>
               <input
                 v-model.number="tableRows"
                 type="number"
@@ -436,7 +437,7 @@ function removeLink() {
               />
             </label>
             <label>
-              <span>列数</span>
+              <span>{{ t('列数') }}</span>
               <input
                 v-model.number="tableCols"
                 type="number"
@@ -447,10 +448,10 @@ function removeLink() {
               />
             </label>
           </div>
-          <p class="table-picker-note">最多 10 × 10</p>
+          <p class="table-picker-note">{{ t('最多 10 × 10') }}</p>
           <footer>
-            <button class="ghost-btn" @click="tablePickerOpen = false">取消</button>
-            <button class="ghost-btn primary" :disabled="!selected" @click="confirmTablePick">插入</button>
+            <button class="ghost-btn" @click="tablePickerOpen = false">{{ t('取消') }}</button>
+            <button class="ghost-btn primary" :disabled="!selected" @click="confirmTablePick">{{ t('插入') }}</button>
           </footer>
         </section>
       </div>

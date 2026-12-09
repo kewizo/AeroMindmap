@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { t } from '../i18n'
 import { redo, setEditorMode, state, toggleReadOnly, undo } from '../store/mindmap'
 
 defineEmits(['back', 'open-settings'])
@@ -24,7 +25,7 @@ function onToggleReadOnly() {
 <template>
   <header class="topbar">
     <div class="brand">
-      <button class="icon-btn back-btn" title="返回我的导图" aria-label="返回我的导图" @click="$emit('back')">
+      <button class="icon-btn back-btn" :title="t('返回我的导图')" :aria-label="t('返回我的导图')" @click="$emit('back')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <path d="M15 5l-7 7 7 7" />
         </svg>
@@ -45,9 +46,9 @@ function onToggleReadOnly() {
           maxlength="40"
           spellcheck="false"
           :readonly="state.readOnly"
-          aria-label="导图标题"
+          :aria-label="t('导图标题')"
         />
-        <span class="save-state"><i></i>已保存到本机</span>
+        <span class="save-state"><i></i>{{ t('已保存到本机') }}</span>
       </div>
     </div>
 
@@ -55,8 +56,8 @@ function onToggleReadOnly() {
       <button
         class="icon-btn mode-btn"
         :class="{ active: isOutline }"
-        :title="isOutline ? '切换到导图视图' : '切换到大纲视图'"
-        aria-label="切换视图"
+        :title="isOutline ? t('切换到导图视图') : t('切换到大纲视图')"
+        :aria-label="t('切换视图')"
         @click="toggleMode"
       >
         <svg v-if="isOutline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -68,15 +69,15 @@ function onToggleReadOnly() {
         <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
           <path d="M4 6h16M6.5 12h13M9 18h10" />
         </svg>
-        <span>{{ isOutline ? '大纲' : '导图' }}</span>
+        <span>{{ isOutline ? t('大纲') : t('导图') }}</span>
       </button>
-      <button class="icon-btn" :disabled="state.readOnly || !canUndo" title="撤销" aria-label="撤销" @click="undo">
+      <button class="icon-btn" :disabled="state.readOnly || !canUndo" :title="t('撤销')" :aria-label="t('撤销')" @click="undo">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M9 14L4 9l5-5" />
           <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H12" />
         </svg>
       </button>
-      <button class="icon-btn" :disabled="state.readOnly || !canRedo" title="重做" aria-label="重做" @click="redo">
+      <button class="icon-btn" :disabled="state.readOnly || !canRedo" :title="t('重做')" :aria-label="t('重做')" @click="redo">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M15 14l5-5-5-5" />
           <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H12" />
@@ -85,8 +86,8 @@ function onToggleReadOnly() {
       <button
         class="icon-btn mode-btn edit-toggle"
         :class="{ active: !state.readOnly }"
-        :title="state.readOnly ? '切换到编辑' : '切换到只读'"
-        :aria-label="state.readOnly ? '切换到编辑' : '切换到只读'"
+        :title="state.readOnly ? t('切换到编辑') : t('切换到只读')"
+        :aria-label="state.readOnly ? t('切换到编辑') : t('切换到只读')"
         @click="onToggleReadOnly"
       >
         <svg v-if="state.readOnly" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -98,7 +99,7 @@ function onToggleReadOnly() {
           <path d="M8 10V7.5a4 4 0 0 1 8 0V10" />
         </svg>
       </button>
-      <button class="icon-btn" title="设置" aria-label="设置" @click="$emit('open-settings')">
+      <button class="icon-btn" :title="t('设置')" :aria-label="t('设置')" @click="$emit('open-settings')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="3" />
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />

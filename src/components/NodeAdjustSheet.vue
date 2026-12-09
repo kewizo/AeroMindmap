@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { t } from '../i18n'
 import {
   findNode,
   removeNodeImage,
@@ -44,11 +45,11 @@ function removeTable() {
 
 <template>
   <div class="sheet-mask" @click.self="emit('close')">
-    <section class="settings-sheet" role="dialog" aria-label="调整图片或表格">
+    <section class="settings-sheet" role="dialog" :aria-label="t('调整图片或表格')">
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
-        <h2>调整</h2>
-        <button class="icon-btn" aria-label="关闭调整" @click="emit('close')">
+        <h2>{{ t('调整') }}</h2>
+        <button class="icon-btn" :aria-label="t('关闭调整')" @click="emit('close')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18" />
           </svg>
@@ -57,7 +58,7 @@ function removeTable() {
       <div class="sheet-body">
         <div v-if="image" class="settings-group">
           <div class="settings-label">
-            <span>图片大小</span>
+            <span>{{ t('图片大小') }}</span>
             <small>{{ imageWidth }}px</small>
           </div>
           <input
@@ -67,57 +68,57 @@ function removeTable() {
             max="208"
             step="2"
             :value="imageWidth"
-            aria-label="图片显示宽度"
+            :aria-label="t('图片显示宽度')"
             @input="setImageWidth"
           />
-          <button class="adjust-remove" @click="removeImage">删除图片</button>
+          <button class="adjust-remove" @click="removeImage">{{ t('删除图片') }}</button>
         </div>
 
         <div v-if="table" class="settings-group">
-          <div class="settings-label">表格</div>
+          <div class="settings-label">{{ t('表格') }}</div>
           <div class="setting-row">
             <div class="row-text">
-              <span>行数</span>
+              <span>{{ t('行数') }}</span>
               <small>{{ table.rows }}</small>
             </div>
             <div class="stepper">
-              <button aria-label="减少行数" @click="resizeTable(table.rows - 1, table.cols, state.selectedId)">−</button>
+              <button :aria-label="t('减少行数')" @click="resizeTable(table.rows - 1, table.cols, state.selectedId)">−</button>
               <em>{{ table.rows }}</em>
-              <button aria-label="增加行数" @click="resizeTable(table.rows + 1, table.cols, state.selectedId)">+</button>
+              <button :aria-label="t('增加行数')" @click="resizeTable(table.rows + 1, table.cols, state.selectedId)">+</button>
             </div>
           </div>
           <div class="setting-row">
             <div class="row-text">
-              <span>列数</span>
+              <span>{{ t('列数') }}</span>
               <small>{{ table.cols }}</small>
             </div>
             <div class="stepper">
-              <button aria-label="减少列数" @click="resizeTable(table.rows, table.cols - 1, state.selectedId)">−</button>
+              <button :aria-label="t('减少列数')" @click="resizeTable(table.rows, table.cols - 1, state.selectedId)">−</button>
               <em>{{ table.cols }}</em>
-              <button aria-label="增加列数" @click="resizeTable(table.rows, table.cols + 1, state.selectedId)">+</button>
+              <button :aria-label="t('增加列数')" @click="resizeTable(table.rows, table.cols + 1, state.selectedId)">+</button>
             </div>
           </div>
           <div class="setting-row">
             <div class="row-text">
-              <span>列宽</span>
+              <span>{{ t('列宽') }}</span>
               <small>{{ table.colWidths[0] }}px</small>
             </div>
             <div class="stepper">
-              <button aria-label="减小列宽" @click="adjustCol(-6)">−</button>
-              <button aria-label="增大列宽" @click="adjustCol(6)">+</button>
+              <button :aria-label="t('减小列宽')" @click="adjustCol(-6)">−</button>
+              <button :aria-label="t('增大列宽')" @click="adjustCol(6)">+</button>
             </div>
           </div>
           <div class="setting-row">
             <div class="row-text">
-              <span>行高</span>
+              <span>{{ t('行高') }}</span>
               <small>{{ table.rowHeights[0] }}px</small>
             </div>
             <div class="stepper">
-              <button aria-label="减小行高" @click="adjustRow(-4)">−</button>
-              <button aria-label="增大行高" @click="adjustRow(4)">+</button>
+              <button :aria-label="t('减小行高')" @click="adjustRow(-4)">−</button>
+              <button :aria-label="t('增大行高')" @click="adjustRow(4)">+</button>
             </div>
           </div>
-          <button class="adjust-remove" @click="removeTable">删除表格</button>
+          <button class="adjust-remove" @click="removeTable">{{ t('删除表格') }}</button>
         </div>
       </div>
     </section>

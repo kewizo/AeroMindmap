@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { t } from '../i18n'
 
 const props = defineProps({
   node: { type: Object, required: true },
@@ -44,11 +45,11 @@ const paletteBtn = ref(null)
 const palettePanel = ref(null)
 const palettePos = ref({ left: 0, top: 0 })
 
-const aligns = [
-  { value: 'left', label: '左对齐' },
-  { value: 'center', label: '居中' },
-  { value: 'right', label: '右对齐' },
-]
+const aligns = computed(() => [
+  { value: 'left', label: t('左对齐') },
+  { value: 'center', label: t('居中') },
+  { value: 'right', label: t('右对齐') },
+])
 
 const size = computed(() => Math.round(props.node.fontSize))
 const activeAlign = computed(() => props.align || props.node.align)
@@ -106,13 +107,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="format-bar" role="toolbar" aria-label="节点格式">
+  <div class="format-bar" role="toolbar" :aria-label="t('节点格式')">
     <slot name="leading"></slot>
     <button
       class="fmt-btn strong"
       :class="{ active: node.bold }"
-      title="加粗"
-      aria-label="加粗"
+      :title="t('加粗')"
+      :aria-label="t('加粗')"
       @mousedown.prevent
       @click="apply('bold')"
     >
@@ -121,8 +122,8 @@ onBeforeUnmount(() => {
     <button
       class="fmt-btn italic"
       :class="{ active: node.italic }"
-      title="斜体"
-      aria-label="斜体"
+      :title="t('斜体')"
+      :aria-label="t('斜体')"
       @mousedown.prevent
       @click="apply('italic')"
     >
@@ -131,8 +132,8 @@ onBeforeUnmount(() => {
     <button
       class="fmt-btn underline"
       :class="{ active: node.underline }"
-      title="下划线"
-      aria-label="下划线"
+      :title="t('下划线')"
+      :aria-label="t('下划线')"
       @mousedown.prevent
       @click="apply('underline')"
     >
@@ -142,9 +143,9 @@ onBeforeUnmount(() => {
     <span class="fmt-sep"></span>
 
     <div class="fmt-size">
-      <button title="减小字号" aria-label="减小字号" @mousedown.prevent @click="changeSize(-1)">−</button>
+      <button :title="t('减小字号')" :aria-label="t('减小字号')" @mousedown.prevent @click="changeSize(-1)">−</button>
       <span>{{ size }}</span>
-      <button title="增大字号" aria-label="增大字号" @mousedown.prevent @click="changeSize(1)">+</button>
+      <button :title="t('增大字号')" :aria-label="t('增大字号')" @mousedown.prevent @click="changeSize(1)">+</button>
     </div>
 
     <span class="fmt-sep"></span>
@@ -170,24 +171,24 @@ onBeforeUnmount(() => {
       <span class="fmt-sep"></span>
     </template>
 
-    <div class="fmt-swatches" aria-label="文字颜色">
-      <span class="swatch-label">字</span>
+    <div class="fmt-swatches" :aria-label="t('文字颜色')">
+      <span class="swatch-label">{{ t('字') }}</span>
       <button
         v-for="color in TEXT_COLORS"
         :key="color"
         class="swatch"
         :class="{ active: node.textColor === color }"
         :style="{ background: color }"
-        :title="`文字颜色 ${color}`"
-        :aria-label="`文字颜色 ${color}`"
+        :title="t('文字颜色 {color}', { color })"
+        :aria-label="t('文字颜色 {color}', { color })"
         @mousedown.prevent
         @click="apply('color', color)"
       ></button>
       <button
         ref="paletteBtn"
         class="swatch palette"
-        title="更多文字颜色"
-        aria-label="更多文字颜色"
+        :title="t('更多文字颜色')"
+        :aria-label="t('更多文字颜色')"
         :aria-expanded="paletteOpen"
         @mousedown.prevent
         @click="togglePalette"
@@ -216,7 +217,7 @@ onBeforeUnmount(() => {
           :class="{ active: node.textColor === color }"
           :style="{ background: color }"
           :title="color"
-          :aria-label="`文字颜色 ${color}`"
+          :aria-label="t('文字颜色 {color}', { color })"
           @click="pickColor(color)"
         ></button>
       </div>
@@ -225,16 +226,16 @@ onBeforeUnmount(() => {
     <template v-if="!hideBg">
       <span class="fmt-sep"></span>
 
-      <div class="fmt-swatches" aria-label="节点背景">
-        <span class="swatch-label">底</span>
+      <div class="fmt-swatches" :aria-label="t('节点背景')">
+        <span class="swatch-label">{{ t('底') }}</span>
         <button
           v-for="color in BG_COLORS"
           :key="color || 'none'"
           class="swatch"
           :class="{ active: node.bg === color, none: !color }"
           :style="color ? { background: color } : {}"
-          :title="color ? `节点背景 ${color}` : '默认背景'"
-          :aria-label="color ? `节点背景 ${color}` : '默认背景'"
+          :title="color ? t('节点背景 {color}', { color }) : t('默认背景')"
+          :aria-label="color ? t('节点背景 {color}', { color }) : t('默认背景')"
           @mousedown.prevent
           @click="apply('bg', color)"
         ></button>

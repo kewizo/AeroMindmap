@@ -1,7 +1,7 @@
 {
   "name": "aeromindmap",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.5",
   "type": "module",
   "description": "AeroMindmap - 自研轻量思维导图（Vue 3 + SVG + Capacitor）",
   "scripts": {
@@ -24,6 +24,7 @@
   "devDependencies": {
     "@capacitor/cli": "^6.2.0",
     "@vitejs/plugin-vue": "^5.2.1",
-    "vite": "^6.0.7"
+    "vite": "^6.0.7",
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

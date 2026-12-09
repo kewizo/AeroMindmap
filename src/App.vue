@@ -3,6 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watchEffect } from 'vue'
 import { App as CapacitorApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
 import { StatusBar, Style } from '@capacitor/status-bar'
+import { registerSW } from 'virtual:pwa-register'
+import { APP_VERSION } from './version'
+import { t } from './i18n'
+import { closeUpdateDialog, runUpdateCheck, updateState } from './store/update'
 import TopBar from './components/TopBar.vue'
 import HomeView from './components/HomeView.vue'
 import MindCanvas from './components/MindCanvas.vue'
@@ -18,6 +22,8 @@ const homeRef = ref(null)
 const showSettings = ref(false)
 const showExport = ref(false)
 const showShare = ref(false)
+const pwaUpdateReady = ref(false)
+let swUpdateTimer = 0
 let backListener = null
 
 const systemDark = ref(false)
@@ -84,7 +90,54 @@ function closeOverlay() {
   return false
 }
 
+function isNativeRuntime() {
+  if (Capacitor.isNativePlatform()) return true
+  // WebView 桥接可能尚未初始化，再兜底检查全局 Capacitor。
+  return typeof window !== 'undefined' && !!window.Capacitor?.isNativePlatform?.()
+}
+
+function setupWebRuntime() {
+  if (typeof navigator === 'undefined') return
+  // 原生包内不注册 Service Worker，保持 WebView 资源加载与旧缓存行为一致。
+  if (isNativeRuntime()) return
+  // 申请持久化存储，降低浏览器自动清理本地数据的概率（用户手动清除仍会丢失）。
+  navigator.storage?.persist?.().catch(() => {})
+  if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return
+  try {
+    registerSW({
+      immediate: true,
+      // autoUpdate 会自动换上新缓存；这里保留一次轻提示，由用户决定何时刷新页面。
+      onNeedReload() {
+        pwaUpdateReady.value = true
+      },
+      onRegisteredSW(_swUrl, registration) {
+        if (!registration) return
+        clearInterval(swUpdateTimer)
+        swUpdateTimer = setInterval(() => {
+          registration.update().catch(() => {})
+        }, 30 * 60 * 1000)
+      },
+    })
+  } catch {
+    /* 不支持 Service Worker 时按普通网页运行 */
+  }
+}
+
+function reloadForUpdate() {
+  pwaUpdateReady.value = false
+  window.location.reload()
+}
+
+function openUpdateDownload() {
+  const url = updateState.info?.apkUrl
+  if (url) window.open(url, '_blank', 'noopener')
+  closeUpdateDialog()
+}
+
 onMounted(async () => {
+  if (!isNativeRuntime()) setupWebRuntime()
+  // 启动后静默检查新版本；失败/离线不提示。
+  setTimeout(() => runUpdateCheck().catch(() => {}), 1500)
   // 部分 Android WebView 在 setup 阶段桥接尚未就绪，挂载后再同步一次系统栏样式。
   applyNativeSystemBars(appearance.value === 'dark')
   if (!Capacitor.isNativePlatform()) return
@@ -107,6 +160,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  clearInterval(swUpdateTimer)
   media?.removeEventListener?.('change', onSchemeChange)
   backListener?.remove?.()
 })
@@ -135,5 +189,117 @@ onBeforeUnmount(() => {
     />
     <ExportSheet v-if="showExport" @close="showExport = false" />
     <ShareSheet v-if="showShare" @close="showShare = false" />
+
+    <transition name="pwa-toast">
+      <div v-if="pwaUpdateReady" class="pwa-update-toast" role="status">
+        <span>{{ t('发现新版本，刷新后生效') }}</span>
+        <button class="pwa-update-refresh" @click="reloadForUpdate">{{ t('刷新') }}</button>
+        <button class="pwa-update-close" :aria-label="t('关闭提示')" @click="pwaUpdateReady = false">×</button>
+      </div>
+    </transition>
+
+    <div v-if="updateState.dialogVisible && updateState.info" class="update-mask" @click.self="closeUpdateDialog">
+      <section class="update-dialog" role="dialog" aria-modal="true" :aria-label="t('发现新版本')">
+        <h2>{{ t('发现新版本') }} {{ updateState.info.versionName }}</h2>
+        <p>{{ t('当前版本 {v}。下载安装最新 APK 即可体验新版本。', { v: APP_VERSION }) }}</p>
+        <p v-if="updateState.info.notes" class="update-notes">{{ updateState.info.notes }}</p>
+        <div class="update-actions">
+          <button class="ghost-btn" @click="closeUpdateDialog">{{ t('以后再说') }}</button>
+          <button class="ghost-btn primary" @click="openUpdateDownload">{{ t('去下载') }}</button>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
+
+<style>
+.pwa-update-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 32px);
+  padding: 9px 10px 9px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+  transform: translateX(-50%);
+}
+.pwa-update-refresh {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background: var(--primary);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.pwa-update-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+}
+.pwa-toast-enter-active,
+.pwa-toast-leave-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.pwa-toast-enter-from,
+.pwa-toast-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 8px);
+}
+.update-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 400;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(10, 14, 26, 0.42);
+}
+.update-dialog {
+  width: min(360px, 100%);
+  padding: 20px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  color: var(--ink);
+}
+.update-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 700;
+}
+.update-dialog p {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.update-notes {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--card-soft);
+}
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+</style>

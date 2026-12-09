@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import { t } from '../i18n'
 import { sharePdf, sharePng } from '../utils/export'
 
 const emit = defineEmits(['close'])
@@ -15,11 +16,11 @@ async function run(kind) {
   try {
     const result = kind === 'png' ? await sharePng() : await sharePdf()
     if (result?.cancelled) return
-    status.value = result?.downloaded ? '文件已下载，请手动发送' : '已打开系统分享'
+    status.value = result?.downloaded ? t('文件已下载，请手动发送') : t('已打开系统分享')
   } catch (error) {
     if (/cancel/i.test(error?.message || '')) return
     isError.value = true
-    status.value = error?.message || '分享失败'
+    status.value = t(error?.message || '分享失败')
   } finally {
     busy.value = ''
   }
@@ -28,11 +29,11 @@ async function run(kind) {
 
 <template>
   <div class="sheet-mask" @click.self="emit('close')">
-    <section class="settings-sheet" role="dialog" aria-label="分享">
+    <section class="settings-sheet" role="dialog" :aria-label="t('分享')">
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
-        <h2>分享</h2>
-        <button class="icon-btn" aria-label="关闭分享" @click="emit('close')">
+        <h2>{{ t('分享') }}</h2>
+        <button class="icon-btn" :aria-label="t('关闭分享')" @click="emit('close')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18" />
           </svg>
@@ -50,7 +51,7 @@ async function run(kind) {
               </svg>
             </span>
             <span class="export-text">
-              <strong>PNG 图片{{ busy === 'png' ? ' · 生成中…' : '' }}</strong>
+              <strong>{{ t('PNG 图片') }}{{ busy === 'png' ? ' · ' + t('生成中…') : '' }}</strong>
             </span>
           </button>
 
@@ -62,7 +63,7 @@ async function run(kind) {
               </svg>
             </span>
             <span class="export-text">
-              <strong>PDF 文档{{ busy === 'pdf' ? ' · 生成中…' : '' }}</strong>
+              <strong>{{ t('PDF 文档') }}{{ busy === 'pdf' ? ' · ' + t('生成中…') : '' }}</strong>
             </span>
           </button>
         </div>

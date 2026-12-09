@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { computeLayout, NODE_PAD_X, NODE_PAD_Y, relationRoutes } from '../model/layout'
 import { htmlHasFormatting, richToPlain } from '../model/rich'
 import FormatBar from './FormatBar.vue'
+import { t } from '../i18n'
 import {
   addChild,
   addRelation,
@@ -2694,8 +2695,8 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
     />
 
     <div v-if="relationFrom" class="relation-hint">
-      <span>选择目标节点以创建关联线</span>
-      <button @click="cancelRelation">取消</button>
+      <span>{{ t('选择目标节点以创建关联线') }}</span>
+      <button @click="cancelRelation">{{ t('取消') }}</button>
     </div>
 
     <div
@@ -2704,7 +2705,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
       :style="{ left: `${selectedRelation.x}px`, top: `${selectedRelation.y}px` }"
       @pointerdown.stop
     >
-      <button @click="deleteSelectedRelation">删除关联线</button>
+      <button @click="deleteSelectedRelation">{{ t('删除关联线') }}</button>
     </div>
 
     <div v-if="editingNode" class="node-editor" :style="editorStyle">
@@ -2746,7 +2747,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           <rect x="8.5" y="8.5" width="11" height="11" rx="2.5" />
           <path d="M15.5 5.5H7A2.5 2.5 0 0 0 4.5 8v8.5" />
         </svg>
-        复制
+        {{ t('复制') }}
       </button>
       <button class="node-menu-item" :disabled="state.readOnly || !menuHit?.parent" @click="cutNode">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -2754,14 +2755,14 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           <circle cx="17.5" cy="18" r="2.6" />
           <path d="M8.4 16.2L18 3.5M15.6 16.2L6 3.5" />
         </svg>
-        剪切
+        {{ t('剪切') }}
       </button>
       <button class="node-menu-item" :disabled="state.readOnly || !hasClipboard()" @click="pasteNode">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <rect x="5" y="4.5" width="14" height="16" rx="2.5" />
           <path d="M9 4.5V3h6v1.5M9 10h6M9 14h6M9 18h4" />
         </svg>
-        粘贴
+        {{ t('粘贴') }}
       </button>
       <button class="node-menu-item" :disabled="state.readOnly" @click="startRelation">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -2769,7 +2770,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           <circle cx="18" cy="6" r="2.3" />
           <path d="M7.6 16.4c2.4-2.4 6.4-2.4 8.8-8.8" />
         </svg>
-        关联线
+        {{ t('关联线') }}
       </button>
       <div class="node-menu-sep"></div>
       <button class="node-menu-item danger" :disabled="state.readOnly || !menuHit?.parent" @click="deleteNode">
@@ -2777,7 +2778,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           <path d="M4 7h16M9.5 7V5h5v2M18 7l-.9 12.5h-10L6 7" />
           <path d="M10 10.5v6M14 10.5v6" />
         </svg>
-        删除
+        {{ t('删除') }}
       </button>
     </div>
   </div>

@@ -1,4 +1,5 @@
 import { createNode } from '../model/mindmap'
+import { t } from '../i18n'
 
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/
 const LIST_RE = /^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$/
@@ -17,7 +18,7 @@ function deepestHeading(stack, root) {
 }
 
 export function parseMarkdown(text, fallbackTitle = '导入的导图') {
-  if (!text || !text.trim()) throw new Error('文件内容为空')
+  if (!text || !text.trim()) throw new Error(t('文件内容为空'))
 
   let root = null
   let title = ''
@@ -93,6 +94,6 @@ export function parseMarkdown(text, fallbackTitle = '导入的导图') {
     }
   }
 
-  if (!root || !meaningful) throw new Error('未识别到标题或列表内容')
+  if (!root || !meaningful) throw new Error(t('未识别到标题或列表内容'))
   return { title: (title || fallbackTitle).trim(), root }
 }

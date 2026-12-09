@@ -1,5 +1,6 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import { t } from '../i18n'
 import { exportFolderZip } from '../utils/export'
 
 const props = defineProps({
@@ -13,12 +14,12 @@ const status = ref('')
 const isError = ref(false)
 const progress = ref({ done: 0, total: 0, title: '' })
 
-const formats = [
-  { value: 'png', label: 'PNG 图片', hint: '逐张导出为图片' },
-  { value: 'pdf', label: 'PDF 文档', hint: '逐份导出为 PDF' },
-  { value: 'md', label: 'Markdown', hint: '保留层级文本' },
-  { value: 'txt', label: '纯文本 TXT', hint: '纯文本大纲' },
-]
+const formats = computed(() => [
+  { value: 'png', label: t('PNG 图片'), hint: t('逐张导出为图片') },
+  { value: 'pdf', label: t('PDF 文档'), hint: t('逐份导出为 PDF') },
+  { value: 'md', label: 'Markdown', hint: t('保留层级文本') },
+  { value: 'txt', label: t('纯文本 TXT'), hint: t('纯文本大纲') },
+])
 
 function close() {
   if (!busy.value) emit('close')
@@ -40,11 +41,11 @@ async function run(format) {
       },
     })
     status.value = result.shared
-      ? `${result.filename} 已生成，已打开系统分享`
-      : `${result.filename} 已生成并开始下载`
+      ? t('{filename} 已生成，已打开系统分享', { filename: result.filename })
+      : t('{filename} 已生成并开始下载', { filename: result.filename })
   } catch (error) {
     isError.value = true
-    status.value = error?.message || '导出失败'
+    status.value = t(error?.message || '导出失败')
   } finally {
     busy.value = ''
   }
@@ -53,11 +54,11 @@ async function run(format) {
 
 <template>
   <div class="sheet-mask" @click.self="close">
-    <section class="settings-sheet" role="dialog" aria-label="导出文件夹">
+    <section class="settings-sheet" role="dialog" :aria-label="t('导出文件夹')">
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
-        <h2>导出文件夹</h2>
-        <button class="icon-btn" aria-label="关闭导出文件夹" :disabled="!!busy" @click="close">
+        <h2>{{ t('导出文件夹') }}</h2>
+        <button class="icon-btn" :aria-label="t('关闭导出文件夹')" :disabled="!!busy" @click="close">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18" />
           </svg>
@@ -68,7 +69,7 @@ async function run(format) {
         <div class="settings-group">
           <div class="settings-label">
             <span>{{ folder.title }}</span>
-            <small>{{ docs.length }} 个文件 · 打包为 zip</small>
+            <small>{{ t('{n} 个文件 · 打包为 zip', { n: docs.length }) }}</small>
           </div>
           <button
             v-for="item in formats"
@@ -84,14 +85,14 @@ async function run(format) {
               </svg>
             </span>
             <span class="export-text">
-              <strong>{{ item.label }}{{ busy === item.value ? ' · 生成中…' : '' }}</strong>
+              <strong>{{ item.label }}{{ busy === item.value ? ' · ' + t('生成中…') : '' }}</strong>
               <small>{{ item.hint }}</small>
             </span>
           </button>
         </div>
 
         <div v-if="busy" class="export-status">
-          正在生成 {{ progress.done }}/{{ progress.total }}
+          {{ t('正在生成 {done}/{total}', { done: progress.done, total: progress.total }) }}
           <template v-if="progress.title"> · {{ progress.title }}</template>
         </div>
         <div v-else-if="status" class="export-status" :class="{ error: isError }">{{ status }}</div>

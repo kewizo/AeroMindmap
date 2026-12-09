@@ -1,5 +1,6 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { t } from '../i18n'
 
 const props = defineProps({
   title: { type: String, required: true },
@@ -34,9 +35,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       <p>{{ message }}</p>
       <p v-if="error" class="confirm-error">{{ error }}</p>
       <div class="confirm-actions">
-        <button ref="cancelRef" class="ghost-btn" :disabled="busy" @click="cancel">取消</button>
+        <button ref="cancelRef" class="ghost-btn" :disabled="busy" @click="cancel">{{ t('取消') }}</button>
         <button class="ghost-btn danger-solid" :disabled="busy" @click="emit('confirm')">
-          {{ busy ? '删除中…' : '删除' }}
+          {{ busy ? t('删除中…') : t('删除') }}
         </button>
       </div>
     </div>

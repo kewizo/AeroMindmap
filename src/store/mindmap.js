@@ -107,6 +107,7 @@ export const DEFAULT_SETTINGS = {
   appearance: 'system',
   theme: '靛蓝',
   homeView: 'grid',
+  language: 'system',
 }
 
 export const state = reactive({
@@ -186,6 +187,7 @@ export async function initStore() {
     appearance: saved.appearance || DEFAULT_SETTINGS.appearance,
     theme: saved.theme || DEFAULT_SETTINGS.theme,
     homeView: saved.homeView || DEFAULT_SETTINGS.homeView,
+    language: saved.language || DEFAULT_SETTINGS.language,
   })
 
   const legacyDocSettings = {}

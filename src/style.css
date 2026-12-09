@@ -223,7 +223,10 @@ input:focus {
   min-height: 0;
   overflow: hidden;
   background: var(--canvas);
+  /* 阻止 iOS 双击缩放与长按菜单干扰节点双击/长按手势 */
   touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
 }
 
 .mind-svg {
@@ -3726,6 +3729,27 @@ kbd {
   color: var(--muted);
 }
 
+.storage-web-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card-soft);
+}
+.storage-web-notice strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.storage-web-notice small {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
 .storage-total-card {
   display: flex;
   flex-direction: column;
@@ -3978,6 +4002,23 @@ kbd {
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--primary);
+}
+
+/* iOS 添加到主屏幕引导 */
+.more-settings .ios-install-hint {
+  border: 1px solid var(--line);
+  background: var(--card-soft);
+}
+.more-settings .ios-install-hint .row-text {
+  align-items: flex-start;
+  gap: 3px;
+}
+.more-settings .ios-install-hint .row-text span {
+  font-size: 13px;
+}
+.more-settings .ios-install-hint .row-text small {
+  font-size: 11.5px;
+  line-height: 1.55;
 }
 
 /* 更多页使用说明 */

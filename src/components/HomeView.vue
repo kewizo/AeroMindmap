@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { Capacitor } from '@capacitor/core'
 import JSZip from 'jszip'
 import DocThumb from './DocThumb.vue'
 import ConfirmDialog from './ConfirmDialog.vue'
@@ -7,6 +8,9 @@ import FolderExportSheet from './FolderExportSheet.vue'
 import LayoutPreview from './LayoutPreview.vue'
 import ItemDetailSheet from './ItemDetailSheet.vue'
 import StoragePanel from './StoragePanel.vue'
+import { setLanguage, t } from '../i18n'
+import { runUpdateCheck, updateState } from '../store/update'
+import { APP_VERSION } from '../version'
 import { LAYOUT_OPTIONS } from '../model/layoutPresets'
 import { parseMarkdown } from '../utils/markdownImport'
 import { parseXmindFile } from '../utils/xmind'
@@ -55,6 +59,7 @@ const collapsedFolders = reactive(new Set())
 const morePage = ref('menu')
 const appearanceOpen = ref(false)
 const themeOpen = ref(false)
+const languageOpen = ref(false)
 const selectMode = ref(false)
 const selectedItems = ref([])
 const moveBatch = ref(null)
@@ -66,11 +71,32 @@ let pressPoint = null
 let pressItem = null
 let suppressClickUntil = 0
 
-const appearanceOptions = [
-  { value: 'light', label: '浅色', hint: '始终使用浅色界面', icon: 'M12 4.5v2M12 17.5v2M4.5 12h2M17.5 12h2M6.7 6.7l1.4 1.4M15.9 15.9l1.4 1.4M17.3 6.7l-1.4 1.4M8.1 15.9l-1.4 1.4M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z' },
-  { value: 'dark', label: '深色', hint: '始终使用深色界面', icon: 'M20 14.4A8 8 0 0 1 9.6 4 8 8 0 1 0 20 14.4Z' },
-  { value: 'system', label: '跟随系统', hint: '随设备外观自动切换', icon: 'M8 3.5h8a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2ZM10.8 18.2h2.4' },
+const appearanceOptions = computed(() => [
+  { value: 'light', label: t('浅色'), hint: t('始终使用浅色界面'), icon: 'M12 4.5v2M12 17.5v2M4.5 12h2M17.5 12h2M6.7 6.7l1.4 1.4M15.9 15.9l1.4 1.4M17.3 6.7l-1.4 1.4M8.1 15.9l-1.4 1.4M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z' },
+  { value: 'dark', label: t('深色'), hint: t('始终使用深色界面'), icon: 'M20 14.4A8 8 0 0 1 9.6 4 8 8 0 1 0 20 14.4Z' },
+  { value: 'system', label: t('跟随系统'), hint: t('随设备外观自动切换'), icon: 'M8 3.5h8a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2ZM10.8 18.2h2.4' },
+])
+
+const languageOptions = [
+  { value: 'system', label: '跟随系统' },
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'en', label: 'English' },
 ]
+
+// iOS 浏览器才展示「添加到主屏幕」引导；原生包与 Android/桌面不显示。
+const isIOSWeb = computed(() => {
+  if (typeof navigator === 'undefined' || Capacitor.isNativePlatform()) return false
+  const ua = navigator.userAgent || ''
+  const ios = /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  if (!ios) return false
+  return !window.navigator.standalone
+})
+
+const isIOSSafari = computed(() => {
+  if (!isIOSWeb.value) return false
+  return !/CriOS|FxiOS|EdgiOS|OPiOS|YaBrowser/.test(navigator.userAgent || '')
+})
 
 const menu = reactive({ visible: false, x: 0, y: 0, item: null })
 
@@ -80,6 +106,7 @@ watch(tab, (value) => {
     morePage.value = 'menu'
     appearanceOpen.value = false
     themeOpen.value = false
+    languageOpen.value = false
   }
 })
 
@@ -153,168 +180,168 @@ const blockedMoveFolderIds = movingFolderIds
 
 const moveSheetOpen = computed(() => !!moveItem.value || !!moveBatch.value)
 const moveSheetTitle = computed(() =>
-  moveBatch.value ? `移动 ${moveBatch.value.length} 项` : '移动到'
+  moveBatch.value ? t('移动 {n} 项', { n: moveBatch.value.length }) : t('移动到')
 )
 
 const moreTitle = computed(() => {
-  if (morePage.value === 'storage') return '存储管理'
-  if (morePage.value === 'help') return '使用说明'
-  if (morePage.value === 'about') return '关于'
+  if (morePage.value === 'storage') return t('存储管理')
+  if (morePage.value === 'help') return t('使用说明')
+  if (morePage.value === 'about') return t('关于')
   return ''
 })
 
 const helpOpen = reactive(new Set())
-const helpSections = [
+const helpSections = computed(() => [
   {
     key: 'browse',
-    title: '文件与新建',
+    title: t('文件与新建'),
     items: [
-      '底部「文件 / 更多」切换主页功能。',
-      '右上角「新建」可创建导图、大纲或文件夹。',
-      '点击文件夹进入下一级；返回键或左上角返回上一级。',
+      t('底部「文件 / 更多」切换主页功能。'),
+      t('右上角「新建」可创建导图、大纲或文件夹。'),
+      t('点击文件夹进入下一级；返回键或左上角返回上一级。'),
     ],
   },
   {
     key: 'node',
-    title: '导图节点',
+    title: t('导图节点'),
     items: [
-      '单击节点：选中并居中显示。',
-      '双击节点：进入编辑状态；只读模式下第二次点击会解除只读。',
-      '双击判定窗口为 360ms，两下点击需在 360ms 内完成；节奏偏慢会按两次单击处理。',
-      '编辑态按住节点可拖动；按住后直接松开会打开节点菜单。',
-      '底部工具栏可新增节点、换行、荧光标记、收起分支和居中画布。',
+      t('单击节点：选中并居中显示。'),
+      t('双击节点：进入编辑状态；只读模式下第二次点击会解除只读。'),
+      t('双击判定窗口为 360ms，两下点击需在 360ms 内完成；节奏偏慢会按两次单击处理。'),
+      t('编辑态按住节点可拖动；按住后直接松开会打开节点菜单。'),
+      t('底部工具栏可新增节点、换行、荧光标记、收起分支和居中画布。'),
     ],
   },
   {
     key: 'gesture',
-    title: '手势与画布',
+    title: t('手势与画布'),
     items: [
-      '空白处拖动平移画布，双指捏合缩放。',
-      '只读模式下节点不可拖动，避免误操作。',
-      '双击空白画布会提交编辑并回到只读模式。',
+      t('空白处拖动平移画布，双指捏合缩放。'),
+      t('只读模式下节点不可拖动，避免误操作。'),
+      t('双击空白画布会提交编辑并回到只读模式。'),
     ],
   },
   {
     key: 'io',
-    title: '导入与导出',
+    title: t('导入与导出'),
     items: [
-      '支持导入 Markdown、XMind 和 ZIP 压缩包。',
-      'ZIP 会按包内目录还原文件夹，并跳过无法识别的文件。',
-      '文档菜单和文档设置中可导出或分享当前导图。',
+      t('支持导入 Markdown、XMind 和 ZIP 压缩包。'),
+      t('ZIP 会按包内目录还原文件夹，并跳过无法识别的文件。'),
+      t('文档菜单和文档设置中可导出或分享当前导图。'),
     ],
   },
   {
     key: 'cache',
-    title: '历史版本与缓存',
+    title: t('历史版本与缓存'),
     items: [
-      '打开文件前会自动保留最近 3 个历史版本。',
-      '在「文档设置 → 历史版本」中查看并还原。',
-      '历史版本属于缓存，「更多 → 存储管理 → 清理」会全部删除。',
+      t('打开文件前会自动保留最近 3 个历史版本。'),
+      t('在「文档设置 → 历史版本」中查看并还原。'),
+      t('历史版本属于缓存，「更多 → 存储管理 → 清理」会全部删除。'),
     ],
   },
   {
     key: 'icons',
-    title: '图标说明',
+    title: t('图标说明'),
   },
-]
+])
 
 // 图标说明复用界面实际使用的 SVG，保证与真实按钮一致。
-const iconHelpItems = [
+const iconHelpItems = computed(() => [
   {
     icons: [
       '<path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />',
       '<circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none" />',
     ],
-    text: '底部导航：切换文件列表与更多设置。',
+    text: t('底部导航：切换文件列表与更多设置。'),
   },
   {
     icons: ['<path d="M12 5v14M5 12h14" />'],
-    text: '右上角新建：创建导图、大纲或文件夹。',
+    text: t('右上角新建：创建导图、大纲或文件夹。'),
   },
   {
     icons: [
       '<circle cx="5" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.7" fill="currentColor" stroke="none" />',
     ],
-    text: '文件卡片菜单：导出、移动、复制、详情、分享、重命名和删除。',
+    text: t('文件卡片菜单：导出、移动、复制、详情、分享、重命名和删除。'),
   },
   {
     icons: ['<path d="M15 5l-7 7 7 7" />'],
-    text: '返回：回到上一级或上一页。',
+    text: t('返回：回到上一级或上一页。'),
   },
   {
     icons: [
       '<path d="M4 6h16M6.5 12h13M9 18h10" />',
       '<circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none" /><circle cx="5" cy="7" r="1.5" fill="currentColor" stroke="none" /><circle cx="5" cy="17" r="1.5" fill="currentColor" stroke="none" /><path d="M7 8.2l3 2.6M7 15.8l3-2.6" />',
     ],
-    text: '视图切换：在导图与大纲之间切换。',
+    text: t('视图切换：在导图与大纲之间切换。'),
   },
   {
     icons: [
       '<path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H12" />',
       '<path d="M15 14l5-5-5-5" /><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H12" />',
     ],
-    text: '撤销 / 重做：回退或恢复最近一次修改。',
+    text: t('撤销 / 重做：回退或恢复最近一次修改。'),
   },
   {
     icons: [
       '<path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z" /><path d="M13.5 6.5l3 3" />',
       '<rect x="4.5" y="10" width="15" height="10" rx="2.5" /><path d="M8 10V7.5a4 4 0 0 1 8 0V10" />',
     ],
-    text: '铅笔表示当前只读、点击进入编辑；锁形表示编辑中、点击切回只读。',
+    text: t('铅笔表示当前只读、点击进入编辑；锁形表示编辑中、点击切回只读。'),
   },
   {
     icons: [
       '<circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />',
     ],
-    text: '设置：打开文档设置。',
+    text: t('设置：打开文档设置。'),
   },
   {
     icons: [
       '<rect x="2.5" y="8.5" width="7" height="7" rx="2" /><path d="M9.5 12h4.2M13.7 12l4.3-4.6M13.7 12l4.3 4.6" /><circle cx="19.5" cy="6.6" r="1.5" /><circle cx="19.5" cy="17.4" r="1.5" />',
     ],
-    text: '新增分支：为选中节点添加子节点。',
+    text: t('新增分支：为选中节点添加子节点。'),
   },
   {
     icons: [
       '<rect x="2.5" y="5" width="8" height="6" rx="2" /><rect x="13.5" y="5" width="8" height="6" rx="2" opacity="0.45" /><path d="M12 14v6M9 17h6" />',
     ],
-    text: '新增同类：为选中节点添加同级节点。',
+    text: t('新增同类：为选中节点添加同级节点。'),
   },
   {
     icons: ['<path d="M20 4v7a4 4 0 0 1-4 4H5" /><path d="M9 10l-5 5 5 5" />'],
-    text: '换行：在节点内插入换行。',
+    text: t('换行：在节点内插入换行。'),
   },
   {
     icons: [
       '<path d="M4 20h16" stroke="#EAB308" /><path d="M8.2 16.2 16.5 8a2.1 2.1 0 0 1 3 3l-8.3 8.2H8.2Z" /><path d="M7 13h4" />',
     ],
-    text: '荧光：为选中文字加黄色高亮。',
+    text: t('荧光：为选中文字加黄色高亮。'),
   },
   {
     icons: [
       '<rect x="4" y="4" width="6.6" height="6.6" rx="1.8" /><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.8" /><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.8" /><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.8" />',
     ],
-    text: '图片 / 表格：调整选中节点的图片或表格。',
+    text: t('图片 / 表格：调整选中节点的图片或表格。'),
   },
   {
     icons: ['<circle cx="12" cy="12" r="8.5" /><path d="M8 12h8" />'],
-    text: '收起 / 展开：收起或展开选中分支。',
+    text: t('收起 / 展开：收起或展开选中分支。'),
   },
   {
     icons: [
       '<path d="M8 3.5H5.5a2 2 0 0 0-2 2V8M16 3.5h2.5a2 2 0 0 1 2 2V8M8 20.5H5.5a2 2 0 0 1-2-2V16M16 20.5h2.5a2 2 0 0 0 2-2V16" /><circle cx="12" cy="12" r="2.2" />',
     ],
-    text: '居中：让整张导图适配画布。',
+    text: t('居中：让整张导图适配画布。'),
   },
   {
     icons: ['<path d="M12 5v14M5 12h14" />'],
-    text: '底部工具栏 ＋：打开字间距、行间距和插入图片、表格、链接。',
+    text: t('底部工具栏 ＋：打开字间距、行间距和插入图片、表格、链接。'),
   },
   {
     icons: ['<circle cx="12" cy="12" r="8.5" /><path d="M8 12h8M12 8v8" />'],
-    text: '节点旁 ＋：分支被收起时出现，点击展开子节点。',
+    text: t('节点旁 ＋：分支被收起时出现，点击展开子节点。'),
   },
-]
+])
 
 function openHelpPage() {
   helpOpen.clear()
@@ -419,25 +446,28 @@ function folderStats(folderId) {
 }
 
 function relativeTime(timestamp) {
-  if (!timestamp) return '刚刚'
+  if (!timestamp) return t('刚刚')
   const diff = Date.now() - timestamp
   const minute = 60 * 1000
   const hour = 60 * minute
   const day = 24 * hour
-  if (diff < minute) return '刚刚'
-  if (diff < hour) return `${Math.floor(diff / minute)} 分钟前`
-  if (diff < day) return `${Math.floor(diff / hour)} 小时前`
-  if (diff < day * 2) return '昨天'
+  if (diff < minute) return t('刚刚')
+  if (diff < hour) return t('{n} 分钟前', { n: Math.floor(diff / minute) })
+  if (diff < day) return t('{n} 小时前', { n: Math.floor(diff / hour) })
+  if (diff < day * 2) return t('昨天')
   const date = new Date(timestamp)
-  return `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  return t('{m} 月 {d} 日', { m: date.getMonth() + 1, d: date.getDate() })
 }
 
 function itemMeta(item) {
   if (item.kind === 'folder') {
     const stats = folderStats(item.id)
-    return `${stats.docs} 个文件 · ${stats.folders} 个子文件夹`
+    return t('{docs} 个文件 · {folders} 个子文件夹', { docs: stats.docs, folders: stats.folders })
   }
-  return `${relativeTime(item.data.updatedAt)} · ${documentNodeCount(item.data)} 个节点`
+  return t('{time} · {nodes} 个节点', {
+    time: relativeTime(item.data.updatedAt),
+    nodes: documentNodeCount(item.data),
+  })
 }
 
 function openItem(item) {
@@ -540,7 +570,7 @@ function navigate(folderId) {
 function createDoc(mode, layout) {
   showNewMenu.value = false
   newStep.value = 'menu'
-  createNewDocument(mode === 'outline' ? '新建大纲' : '未命名导图', {
+  createNewDocument(mode === 'outline' ? t('新建大纲') : t('未命名导图'), {
     mode,
     folderId: state.folderId,
     settings: layout ? { layout } : undefined,
@@ -549,7 +579,7 @@ function createDoc(mode, layout) {
 
 async function createFolder() {
   showNewMenu.value = false
-  const folder = await createNewFolder('新建文件夹', state.folderId)
+  const folder = await createNewFolder(t('新建文件夹'), state.folderId)
   if (folder) startRename({ kind: 'folder', id: folder.id, data: folder })
 }
 
@@ -583,7 +613,7 @@ function deleteFromMenu(item) {
 }
 
 const deleteTitle = computed(() =>
-  pendingDelete.value?.kind === 'folder' ? '删除这个文件夹？' : '删除这个文件？'
+  pendingDelete.value?.kind === 'folder' ? t('删除这个文件夹？') : t('删除这个文件？')
 )
 
 const deleteMessage = computed(() => {
@@ -591,9 +621,15 @@ const deleteMessage = computed(() => {
   if (!item) return ''
   if (item.kind === 'folder') {
     const stats = folderStats(item.id)
-    return `「${item.data.title}」及其中 ${stats.docs} 个文件、${stats.folders} 个子文件夹将被永久删除，无法恢复。`
+    return t('「{title}」及其中 {docs} 个文件、{folders} 个子文件夹将被永久删除，无法恢复。', {
+      title: item.data.title,
+      docs: stats.docs,
+      folders: stats.folders,
+    })
   }
-  return `「${item.data.title || '未命名导图'}」将被永久删除，无法恢复。`
+  return t('「{title}」将被永久删除，无法恢复。', {
+    title: item.data.title || t('未命名导图'),
+  })
 })
 
 async function confirmDelete() {
@@ -606,7 +642,7 @@ async function confirmDelete() {
     else await removeDocument(item.id)
     pendingDelete.value = null
   } catch (error) {
-    deleteError.value = error?.message || '删除失败，请重试'
+    deleteError.value = error?.message || t('删除失败，请重试')
   } finally {
     deleting.value = false
   }
@@ -675,7 +711,7 @@ async function onXmindFile(event) {
     showNewMenu.value = false
     await createNewDocument(result.title, { root: result.root, folderId: state.folderId })
   } catch (error) {
-    importError.value = error?.message || '导入 XMind 失败，请检查文件'
+    importError.value = error?.message || t('导入 XMind 失败，请检查文件')
   } finally {
     importing.value = false
   }
@@ -689,12 +725,12 @@ async function onImportFile(event) {
   importError.value = ''
   try {
     const text = await file.text()
-    const fallback = file.name.replace(/\.md$/i, '').trim() || '导入的导图'
+    const fallback = file.name.replace(/\.md$/i, '').trim() || t('导入的导图')
     const { title, root } = parseMarkdown(text, fallback)
     showNewMenu.value = false
     await createNewDocument(title, { root, folderId: state.folderId })
   } catch (error) {
-    importError.value = error?.message || '导入失败，请检查 Markdown 文件'
+    importError.value = error?.message || t('导入失败，请检查 Markdown 文件')
   } finally {
     importing.value = false
   }
@@ -758,7 +794,7 @@ async function onZipFile(event) {
         name === 'Thumbs.db' ||
         name.startsWith('._')
       ) {
-        report.skipped.push({ name: path, reason: '系统或隐藏文件' })
+        report.skipped.push({ name: path, reason: t('系统或隐藏文件') })
         continue
       }
       const parts = path.split('/')
@@ -768,8 +804,8 @@ async function onZipFile(event) {
         report.skipped.push({
           name: path,
           reason: lower.includes('.')
-            ? `不支持的文件类型（.${lower.split('.').pop()}）`
-            : '缺少可识别的扩展名',
+            ? t('不支持的文件类型（.{ext}）', { ext: lower.split('.').pop() })
+            : t('缺少可识别的扩展名'),
         })
         continue
       }
@@ -777,7 +813,7 @@ async function onZipFile(event) {
         const folderId = await ensureZipFolder(parts, state.folderId, folderCache, report)
         if (lower.endsWith('.md')) {
           const text = await entry.async('string')
-          const fallback = zipBaseName(fileName) || '导入的导图'
+          const fallback = zipBaseName(fileName) || t('导入的导图')
           const { title, root } = parseMarkdown(text, fallback)
           await createNewDocument(title, { root, folderId, open: false })
         } else {
@@ -791,7 +827,7 @@ async function onZipFile(event) {
       } catch (error) {
         report.skipped.push({
           name: path,
-          reason: error?.message || '文件解析失败',
+          reason: error?.message || t('文件解析失败'),
         })
       }
     }
@@ -799,7 +835,7 @@ async function onZipFile(event) {
     importReport.value = report
   } catch (error) {
     showNewMenu.value = false
-    importReport.value = { docs: 0, folders: 0, skipped: [], error: error?.message || '压缩包无法读取' }
+    importReport.value = { docs: 0, folders: 0, skipped: [], error: error?.message || t('压缩包无法读取') }
   } finally {
     importing.value = false
   }
@@ -847,7 +883,7 @@ async function confirmMove(folderId) {
   if (moveBatch.value) {
     const result = await moveItems(moveBatch.value, folderId)
     if (result.failed) {
-      moveError.value = '部分项目无法移动到该目录，请重试'
+      moveError.value = t('部分项目无法移动到该目录，请重试')
       return
     }
     moveBatch.value = null
@@ -859,7 +895,7 @@ async function confirmMove(folderId) {
   if (item.kind === 'folder') {
     const ok = await moveFolder(item.id, folderId)
     if (!ok) {
-      moveError.value = '不能把文件夹移动到自身或子目录'
+      moveError.value = t('不能把文件夹移动到自身或子目录')
       return
     }
   } else {
@@ -928,6 +964,10 @@ function handleBack() {
       appearanceOpen.value = false
       return true
     }
+    if (languageOpen.value) {
+      languageOpen.value = false
+      return true
+    }
     if (morePage.value !== 'menu') {
       // 使用说明等子页面内，返回键先回更多首页，而不是先收起分类。
       if (morePage.value === 'help') closeHelpPage()
@@ -973,7 +1013,7 @@ defineExpose({ handleBack })
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <path d="M12 5v14M5 12h14" />
             </svg>
-            新建
+            {{ t('新建') }}
           </button>
           <input
             ref="importInput"
@@ -1000,19 +1040,19 @@ defineExpose({ handleBack })
       </header>
 
       <header v-else class="home-head select-head">
-        <button class="text-btn" @click="exitSelection">取消</button>
-        <strong class="select-title">已选择 {{ selectedCount }} 项</strong>
+        <button class="text-btn" @click="exitSelection">{{ t('取消') }}</button>
+        <strong class="select-title">{{ t('已选择 {n} 项', { n: selectedCount }) }}</strong>
         <button class="text-btn" @click="selectAllVisible">
-          {{ allSelected ? '取消全选' : '全选' }}
+          {{ allSelected ? t('取消全选') : t('全选') }}
         </button>
       </header>
 
       <div v-if="showNewMenu" class="sheet-mask" @click.self="showNewMenu = false">
-        <section class="settings-sheet" role="dialog" aria-label="新建">
+        <section class="settings-sheet" role="dialog" :aria-label="t('新建')">
           <div class="sheet-grabber"></div>
           <header class="sheet-head">
-            <h2>{{ newStep === 'menu' ? '新建' : '选择导图样式' }}</h2>
-            <button class="icon-btn" aria-label="关闭新建" @click="showNewMenu = false">
+            <h2>{{ newStep === 'menu' ? t('新建') : t('选择导图样式') }}</h2>
+            <button class="icon-btn" :aria-label="t('关闭新建')" @click="showNewMenu = false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
                 <path d="M6 6l12 12M18 6L6 18" />
               </svg>
@@ -1021,7 +1061,7 @@ defineExpose({ handleBack })
           <div class="sheet-body">
             <template v-if="newStep === 'menu'">
               <div class="settings-group">
-                <div class="settings-label">新建</div>
+                <div class="settings-label">{{ t('新建') }}</div>
                 <button class="export-item" :disabled="importing" @click="newStep = 'layout'">
                 <span class="export-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -1031,7 +1071,7 @@ defineExpose({ handleBack })
                     <path d="M7 8.2l3 2.6M7 15.8l3-2.6" />
                   </svg>
                 </span>
-                <span class="export-text"><strong>新建导图</strong></span>
+                <span class="export-text"><strong>{{ t('新建导图') }}</strong></span>
               </button>
               <button class="export-item" :disabled="importing" @click="createDoc('outline')">
                 <span class="export-icon">
@@ -1039,7 +1079,7 @@ defineExpose({ handleBack })
                     <path d="M4 6h16M4 12h11M4 18h13" />
                   </svg>
                 </span>
-                <span class="export-text"><strong>新建大纲</strong></span>
+                <span class="export-text"><strong>{{ t('新建大纲') }}</strong></span>
               </button>
               <button class="export-item" :disabled="importing" @click="createFolder">
                 <span class="export-icon">
@@ -1047,11 +1087,11 @@ defineExpose({ handleBack })
                     <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
                   </svg>
                 </span>
-                <span class="export-text"><strong>新建文件夹</strong></span>
+                <span class="export-text"><strong>{{ t('新建文件夹') }}</strong></span>
               </button>
               </div>
               <div class="settings-group">
-                <div class="settings-label">导入</div>
+                <div class="settings-label">{{ t('导入') }}</div>
                 <button class="export-item" :disabled="importing" @click="triggerImport">
                 <span class="export-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -1059,7 +1099,7 @@ defineExpose({ handleBack })
                   </svg>
                 </span>
                 <span class="export-text">
-                  <strong>导入 Markdown{{ importing ? ' · 导入中…' : '' }}</strong>
+                  <strong>{{ importing ? t('导入 Markdown · 导入中…') : t('导入 Markdown') }}</strong>
                 </span>
               </button>
               <button class="export-item" :disabled="importing" @click="triggerXmindImport">
@@ -1070,7 +1110,7 @@ defineExpose({ handleBack })
                   </svg>
                 </span>
                 <span class="export-text">
-                  <strong>导入 XMind{{ importing ? ' · 导入中…' : '' }}</strong>
+                  <strong>{{ importing ? t('导入 XMind · 导入中…') : t('导入 XMind') }}</strong>
                 </span>
               </button>
               <button class="export-item" :disabled="importing" @click="triggerZipImport">
@@ -1083,7 +1123,7 @@ defineExpose({ handleBack })
                   </svg>
                 </span>
                 <span class="export-text">
-                  <strong>导入压缩包（ZIP）{{ importing ? ' · 导入中…' : '' }}</strong>
+                  <strong>{{ importing ? t('导入压缩包（ZIP） · 导入中…') : t('导入压缩包（ZIP）') }}</strong>
                 </span>
               </button>
               </div>
@@ -1100,19 +1140,19 @@ defineExpose({ handleBack })
                     <span class="layout-preview" aria-hidden="true">
                       <LayoutPreview :value="option.value" />
                     </span>
-                    <span class="layout-card-label">{{ option.label }}</span>
+                    <span class="layout-card-label">{{ t(option.label) }}</span>
                   </button>
                 </div>
               </div>
-              <button class="ghost-btn new-back-btn" @click="newStep = 'menu'">返回</button>
+              <button class="ghost-btn new-back-btn" @click="newStep = 'menu'">{{ t('返回') }}</button>
             </template>
             <div v-if="importError" class="export-status error">{{ importError }}</div>
           </div>
         </section>
       </div>
 
-      <nav v-if="path.length" class="breadcrumbs" aria-label="文件夹路径">
-        <button class="crumb home-crumb" title="根目录" aria-label="根目录" @click="navigate(null)">
+      <nav v-if="path.length" class="breadcrumbs" :aria-label="t('文件夹路径')">
+        <button class="crumb home-crumb" :title="t('根目录')" :aria-label="t('根目录')" @click="navigate(null)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M4.5 10.5L12 4l7.5 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-3.5v-5h-5v5H6A1.5 1.5 0 0 1 4.5 19Z" />
           </svg>
@@ -1123,11 +1163,11 @@ defineExpose({ handleBack })
             {{ crumb.title }}
           </button>
         </template>
-        <button v-if="state.folderId" class="crumb-back" aria-label="返回上一级" @click="navigate(parentFolderId)">
+        <button v-if="state.folderId" class="crumb-back" :aria-label="t('返回上一级')" @click="navigate(parentFolderId)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M14.5 6L8.5 12l6 6" />
           </svg>
-          返回
+          {{ t('返回') }}
         </button>
       </nav>
 
@@ -1137,11 +1177,11 @@ defineExpose({ handleBack })
             <circle cx="10.5" cy="10.5" r="6.5" />
             <path d="M15.5 15.5L21 21" />
           </svg>
-          <input v-model="query" type="search" placeholder="搜索当前目录" spellcheck="false" />
+          <input v-model="query" type="search" :placeholder="t('搜索当前目录')" spellcheck="false" />
         </label>
-        <span class="doc-count">{{ totalFolders }} 文件夹 · {{ totalDocs }} 文件</span>
-        <div class="view-switch" role="group" aria-label="视图切换">
-          <button :class="{ active: settings.homeView === 'grid' }" title="图标视图" aria-label="图标视图" @click="settings.homeView = 'grid'">
+        <span class="doc-count">{{ t('{folders} 文件夹 · {docs} 文件', { folders: totalFolders, docs: totalDocs }) }}</span>
+        <div class="view-switch" role="group" :aria-label="t('视图切换')">
+          <button :class="{ active: settings.homeView === 'grid' }" :title="t('图标视图')" :aria-label="t('图标视图')" @click="settings.homeView = 'grid'">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
               <rect x="4" y="4" width="6.5" height="6.5" rx="1.6" />
               <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" />
@@ -1149,7 +1189,7 @@ defineExpose({ handleBack })
               <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" />
             </svg>
           </button>
-          <button :class="{ active: settings.homeView === 'list' }" title="列表视图" aria-label="列表视图" @click="settings.homeView = 'list'">
+          <button :class="{ active: settings.homeView === 'list' }" :title="t('列表视图')" :aria-label="t('列表视图')" @click="settings.homeView = 'list'">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
               <path d="M4 6h16M4 12h16M4 18h16" />
             </svg>
@@ -1178,7 +1218,7 @@ defineExpose({ handleBack })
             v-if="selectMode"
             class="select-check"
             :class="{ checked: isSelected(item) }"
-            :aria-label="isSelected(item) ? '已选择' : '未选择'"
+            :aria-label="isSelected(item) ? t('已选择') : t('未选择')"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5 12.5l4.2 4.2L19 7" />
@@ -1196,7 +1236,7 @@ defineExpose({ handleBack })
                 <svg class="folder-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
                   <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v8A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5Z" />
                 </svg>
-                <span class="folder-count">{{ folderStats(item.id).docs }} 个文件</span>
+                <span class="folder-count">{{ t('{n} 个文件', { n: folderStats(item.id).docs }) }}</span>
               </div>
               <div v-else class="doc-thumb">
                 <DocThumb :doc="item.data" />
@@ -1230,14 +1270,14 @@ defineExpose({ handleBack })
                 @blur="commitRename(item)"
               />
               <template v-else>
-                <h3>{{ item.data.title || (item.kind === 'folder' ? '新建文件夹' : '未命名导图') }}</h3>
+                <h3>{{ item.data.title || (item.kind === 'folder' ? t('新建文件夹') : t('未命名导图')) }}</h3>
                 <p>{{ itemMeta(item) }}</p>
               </template>
             </div>
           </div>
 
           <div v-if="!selectMode" class="card-actions" @click.stop @pointerdown.stop>
-            <button class="icon-btn menu-trigger" title="更多操作" aria-label="更多操作" @click.stop="openItemMenu($event, item)">
+            <button class="icon-btn menu-trigger" :title="t('更多操作')" :aria-label="t('更多操作')" @click.stop="openItemMenu($event, item)">
               <svg viewBox="0 0 24 24" fill="currentColor">
                 <circle cx="5" cy="12" r="1.7" />
                 <circle cx="12" cy="12" r="1.7" />
@@ -1254,8 +1294,8 @@ defineExpose({ handleBack })
           <rect x="14" y="13" width="7" height="7" rx="2" />
           <path d="M10 7.5h3.5a1.5 1.5 0 0 1 1.5 1.5v4M14 13H10.5A1.5 1.5 0 0 1 9 11.5v-4" opacity="0.5" />
         </svg>
-        <strong>{{ query ? '没有找到匹配内容' : '这里还是空的' }}</strong>
-        <button v-if="!query" class="new-doc-btn" @click="showNewMenu = true">新建</button>
+        <strong>{{ query ? t('没有找到匹配内容') : t('这里还是空的') }}</strong>
+        <button v-if="!query" class="new-doc-btn" @click="showNewMenu = true">{{ t('新建') }}</button>
       </div>
     </div>
 
@@ -1277,7 +1317,7 @@ defineExpose({ handleBack })
         </template>
         <template v-else>
           <div class="home-brand">
-            <button class="icon-btn back-btn" title="返回" aria-label="返回" @click="goMoreMenu">
+            <button class="icon-btn back-btn" :title="t('返回')" :aria-label="t('返回')" @click="goMoreMenu">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M15 5l-7 7 7 7" />
               </svg>
@@ -1288,11 +1328,21 @@ defineExpose({ handleBack })
       </header>
 
       <div v-if="morePage === 'menu'" class="more-settings">
+        <div v-if="isIOSWeb" class="settings-group ios-install-hint">
+          <div class="setting-row">
+            <div class="row-text">
+              <span>{{ isIOSSafari ? t('安装到主屏幕') : t('请用 Safari 安装') }}</span>
+              <small v-if="isIOSSafari">{{ t('点 Safari 底部「分享」→「添加到主屏幕」，即可全屏并离线使用。') }}</small>
+              <small v-else>{{ t('iOS 仅 Safari 支持添加到主屏幕：请用 Safari 打开本页，再点「分享 → 添加到主屏幕」。') }}</small>
+            </div>
+          </div>
+        </div>
+
         <div class="settings-group">
           <button
             class="setting-row entry-row"
             :aria-expanded="themeOpen"
-            aria-label="主题色"
+            :aria-label="t('主题色')"
             @click="themeOpen = !themeOpen"
           >
             <div class="row-text">
@@ -1304,7 +1354,7 @@ defineExpose({ handleBack })
                   <circle cx="15.8" cy="9.8" r="1" fill="currentColor" stroke="none" />
                 </svg>
               </span>
-              <span>主题色</span>
+              <span>{{ t('主题色') }}</span>
             </div>
             <svg
               class="entry-chevron"
@@ -1326,14 +1376,14 @@ defineExpose({ handleBack })
                 :key="item.name"
                 class="theme-item"
                 :class="{ active: settings.theme === item.name }"
-                :aria-label="item.name"
+                :aria-label="t(item.name)"
                 @click="settings.theme = item.name"
               >
                 <span
                   class="theme-dot"
                   :style="{ background: `linear-gradient(135deg, ${item.primary}, ${item.primary2})` }"
                 ></span>
-                <span>{{ item.name }}</span>
+                <span>{{ t(item.name) }}</span>
               </button>
             </div>
           </div>
@@ -1343,7 +1393,7 @@ defineExpose({ handleBack })
           <button
             class="setting-row entry-row"
             :aria-expanded="appearanceOpen"
-            aria-label="外观"
+            :aria-label="t('外观')"
             @click="appearanceOpen = !appearanceOpen"
           >
             <div class="row-text">
@@ -1353,7 +1403,7 @@ defineExpose({ handleBack })
                   <path d="M12 3.2v2M12 18.8v2M3.2 12h2M18.8 12h2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4" />
                 </svg>
               </span>
-              <span>外观</span>
+              <span>{{ t('外观') }}</span>
             </div>
             <svg
               class="entry-chevron"
@@ -1394,6 +1444,54 @@ defineExpose({ handleBack })
         </div>
 
         <div class="settings-group">
+          <button
+            class="setting-row entry-row"
+            :aria-expanded="languageOpen"
+            @click="languageOpen = !languageOpen"
+          >
+            <div class="row-text">
+              <span class="row-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="8.5" />
+                  <path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5s-1.2 6.1-3.6 8.5M12 3.5C9.6 5.9 8.4 8.8 8.4 12s1.2 6.1 3.6 8.5" />
+                </svg>
+              </span>
+              <span>{{ t('语言') }}</span>
+            </div>
+            <svg
+              class="entry-chevron"
+              :class="{ open: languageOpen }"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M9 5l7 7-7 7" />
+            </svg>
+          </button>
+          <div v-if="languageOpen" class="appearance-list more-appearance">
+            <button
+              v-for="option in languageOptions"
+              :key="option.value"
+              class="appearance-option"
+              :class="{ active: (settings.language || 'system') === option.value }"
+              @click="setLanguage(option.value); languageOpen = false"
+            >
+              <span class="appearance-copy">
+                <strong>{{ option.value === 'system' ? t('跟随系统') : option.label }}</strong>
+              </span>
+              <span class="appearance-check">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 12.5l4.2 4.2L19 7" />
+                </svg>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-group">
           <button class="setting-row entry-row" @click="morePage = 'storage'">
             <div class="row-text">
               <span class="row-icon" aria-hidden="true">
@@ -1403,7 +1501,7 @@ defineExpose({ handleBack })
                   <path d="M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6" />
                 </svg>
               </span>
-              <span>存储管理</span>
+              <span>{{ t('存储管理') }}</span>
             </div>
             <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M9 5l7 7-7 7" />
@@ -1420,7 +1518,7 @@ defineExpose({ handleBack })
                   <path d="M12 6.5v13" />
                 </svg>
               </span>
-              <span>使用说明</span>
+              <span>{{ t('使用说明') }}</span>
             </div>
             <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M9 5l7 7-7 7" />
@@ -1438,7 +1536,7 @@ defineExpose({ handleBack })
                   <circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none" />
                 </svg>
               </span>
-              <span>关于</span>
+              <span>{{ t('关于') }}</span>
             </div>
             <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <path d="M9 5l7 7-7 7" />
@@ -1504,54 +1602,68 @@ defineExpose({ handleBack })
         <div class="settings-group">
           <div class="setting-row">
             <div class="row-text">
-              <span>应用名称</span>
+              <span>{{ t('应用名称') }}</span>
               <small>AeroMindmap</small>
             </div>
           </div>
           <div class="setting-row">
             <div class="row-text">
-              <span>版本</span>
-              <small>0.1.0</small>
+              <span>{{ t('版本') }}</span>
+              <small>{{ APP_VERSION }}</small>
+            </div>
+          </div>
+          <button
+            class="setting-row entry-row"
+            :disabled="updateState.checking"
+            @click="runUpdateCheck({ manual: true })"
+          >
+            <div class="row-text">
+              <span>{{ updateState.checking ? t('检查更新中…') : t('检查更新') }}</span>
+              <small v-if="updateState.manualMessage === 'latest'">{{ t('已是最新版本') }}</small>
+              <small v-else-if="updateState.manualMessage === 'failed'">{{ t('检查失败，请稍后重试') }}</small>
+            </div>
+            <svg class="entry-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" />
+            </svg>
+          </button>
+          <div class="setting-row">
+            <div class="row-text">
+              <span>{{ t('数据存储') }}</span>
+              <small>{{ t('本地保存') }}</small>
             </div>
           </div>
           <div class="setting-row">
             <div class="row-text">
-              <span>数据存储</span>
-              <small>本地保存</small>
-            </div>
-          </div>
-          <div class="setting-row">
-            <div class="row-text">
-              <span>渲染方式</span>
-              <small>自研 SVG</small>
+              <span>{{ t('渲染方式') }}</span>
+              <small>{{ t('自研 SVG') }}</small>
             </div>
           </div>
         </div>
 
         <div class="settings-group about-notes">
-          <p>已核查：导出文件只写入应用私有缓存目录用于系统分享，不会写入相册或公共下载目录；临时文件可在「存储管理」中清理。</p>
+          <p>{{ t('已核查：导出文件只写入应用私有缓存目录用于系统分享，不会写入相册或公共下载目录；临时文件可在「存储管理」中清理。') }}</p>
         </div>
       </div>
     </div>
   </div>
 
-  <div v-if="selectMode" class="select-actions" role="toolbar" aria-label="批量操作">
-    <span class="select-actions-count">已选 {{ selectedCount }} 项</span>
+  <div v-if="selectMode" class="select-actions" role="toolbar" :aria-label="t('批量操作')">
+    <span class="select-actions-count">{{ t('已选 {n} 项', { n: selectedCount }) }}</span>
     <button class="new-doc-btn" @click="openBatchMove">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
         <path d="M12 10v6M9 13l3 3 3-3" />
       </svg>
-      移动到…
+      {{ t('移动到…') }}
     </button>
   </div>
 
-  <nav class="home-tabbar" aria-label="主导航">
+  <nav class="home-tabbar" :aria-label="t('主导航')">
     <button :class="{ active: tab === 'files' }" @click="tab = 'files'">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
       </svg>
-      <span>文件</span>
+      <span>{{ t('文件') }}</span>
     </button>
     <button :class="{ active: tab === 'more' }" @click="tab = 'more'">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
@@ -1559,16 +1671,16 @@ defineExpose({ handleBack })
         <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
         <circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none" />
       </svg>
-      <span>更多</span>
+      <span>{{ t('更多') }}</span>
     </button>
   </nav>
 
   <div v-if="importReport" class="sheet-mask" @click.self="importReport = null">
-    <section class="settings-sheet import-report" role="dialog" aria-label="压缩包导入结果">
+    <section class="settings-sheet import-report" role="dialog" :aria-label="t('压缩包导入结果')">
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
-        <h2>导入结果</h2>
-        <button class="icon-btn" aria-label="关闭导入结果" @click="importReport = null">
+        <h2>{{ t('导入结果') }}</h2>
+        <button class="icon-btn" :aria-label="t('关闭导入结果')" @click="importReport = null">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18" />
           </svg>
@@ -1578,10 +1690,10 @@ defineExpose({ handleBack })
         <div v-if="importReport.error" class="export-status error">{{ importReport.error }}</div>
         <template v-else>
           <div class="import-report-summary">
-            成功导入 <strong>{{ importReport.docs }}</strong> 个文档、<strong>{{ importReport.folders }}</strong> 个文件夹
+            {{ t('成功导入') }} <strong>{{ importReport.docs }}</strong> {{ t('个文档、') }}<strong>{{ importReport.folders }}</strong> {{ t('个文件夹') }}
           </div>
           <div v-if="importReport.skipped.length" class="import-report-skipped">
-            <div class="settings-label">跳过 {{ importReport.skipped.length }} 项</div>
+            <div class="settings-label">{{ t('跳过 {n} 项', { n: importReport.skipped.length }) }}</div>
             <ul class="import-report-list">
               <li v-for="(item, index) in importReport.skipped" :key="`${item.name}-${index}`">
                 <span>{{ item.name }}</span>
@@ -1589,9 +1701,9 @@ defineExpose({ handleBack })
               </li>
             </ul>
           </div>
-          <p v-else class="import-report-ok">没有跳过文件。</p>
+          <p v-else class="import-report-ok">{{ t('没有跳过文件。') }}</p>
         </template>
-        <button class="ghost-btn primary import-report-close" @click="importReport = null">完成</button>
+        <button class="ghost-btn primary import-report-close" @click="importReport = null">{{ t('完成') }}</button>
       </div>
     </section>
   </div>
@@ -1599,23 +1711,23 @@ defineExpose({ handleBack })
   <div v-if="menu.visible" class="popover-mask" @click="closeMenu"></div>
   <div v-if="menu.visible && menu.item" class="item-menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" @click.stop>
     <template v-if="menu.item.kind === 'doc'">
-      <button class="item-menu-btn" @click="exportItem(menu.item)">导出</button>
-      <button class="item-menu-btn" @click="moveTarget(menu.item)">移动</button>
-      <button class="item-menu-btn" @click="duplicateItem(menu.item)">创建副本</button>
-      <button class="item-menu-btn" @click="openDetail(menu.item)">详情</button>
-      <button class="item-menu-btn" @click="shareItem(menu.item)">分享</button>
+      <button class="item-menu-btn" @click="exportItem(menu.item)">{{ t('导出') }}</button>
+      <button class="item-menu-btn" @click="moveTarget(menu.item)">{{ t('移动') }}</button>
+      <button class="item-menu-btn" @click="duplicateItem(menu.item)">{{ t('创建副本') }}</button>
+      <button class="item-menu-btn" @click="openDetail(menu.item)">{{ t('详情') }}</button>
+      <button class="item-menu-btn" @click="shareItem(menu.item)">{{ t('分享') }}</button>
       <div class="item-menu-sep"></div>
-      <button class="item-menu-btn" @click="renameFromMenu(menu.item)">重命名</button>
-      <button class="item-menu-btn danger" @click="deleteFromMenu(menu.item)">删除</button>
+      <button class="item-menu-btn" @click="renameFromMenu(menu.item)">{{ t('重命名') }}</button>
+      <button class="item-menu-btn danger" @click="deleteFromMenu(menu.item)">{{ t('删除') }}</button>
     </template>
     <template v-else>
-      <button class="item-menu-btn" @click="exportFolder(menu.item)">导出</button>
-      <button class="item-menu-btn" @click="moveTarget(menu.item)">移动</button>
-      <button class="item-menu-btn" @click="duplicateItem(menu.item)">创建副本</button>
-      <button class="item-menu-btn" @click="openDetail(menu.item)">详情</button>
+      <button class="item-menu-btn" @click="exportFolder(menu.item)">{{ t('导出') }}</button>
+      <button class="item-menu-btn" @click="moveTarget(menu.item)">{{ t('移动') }}</button>
+      <button class="item-menu-btn" @click="duplicateItem(menu.item)">{{ t('创建副本') }}</button>
+      <button class="item-menu-btn" @click="openDetail(menu.item)">{{ t('详情') }}</button>
       <div class="item-menu-sep"></div>
-      <button class="item-menu-btn" @click="renameFromMenu(menu.item)">重命名</button>
-      <button class="item-menu-btn danger" @click="deleteFromMenu(menu.item)">删除</button>
+      <button class="item-menu-btn" @click="renameFromMenu(menu.item)">{{ t('重命名') }}</button>
+      <button class="item-menu-btn danger" @click="deleteFromMenu(menu.item)">{{ t('删除') }}</button>
     </template>
   </div>
 
@@ -1624,14 +1736,14 @@ defineExpose({ handleBack })
       <div class="sheet-grabber"></div>
       <header class="sheet-head">
         <h2>{{ moveSheetTitle }}</h2>
-        <button class="icon-btn" aria-label="关闭" @click="closeMoveSheet">
+        <button class="icon-btn" :aria-label="t('关闭')" @click="closeMoveSheet">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M6 6l12 12M18 6L6 18" />
           </svg>
         </button>
       </header>
       <div class="sheet-body move-body">
-        <button class="move-choice" @click="confirmMove(null)">根目录</button>
+        <button class="move-choice" @click="confirmMove(null)">{{ t('根目录') }}</button>
         <div
           v-for="folder in folderChoices"
           :key="folder.id"
@@ -1641,17 +1753,17 @@ defineExpose({ handleBack })
           <button
             class="move-choice"
             :disabled="folder.disabled"
-            :title="folder.disabled ? '不能移动到自身或子目录' : folder.title"
+            :title="folder.disabled ? t('不能移动到自身或子目录') : folder.title"
             @click="confirmMove(folder.id)"
           >
             {{ folder.title }}
-            <small v-if="folder.disabled" class="move-choice-hint">不可选</small>
+            <small v-if="folder.disabled" class="move-choice-hint">{{ t('不可选') }}</small>
           </button>
           <button
             v-if="folder.hasChildren"
             class="move-toggle"
             :class="{ collapsed: collapsedFolders.has(folder.id) }"
-            :aria-label="collapsedFolders.has(folder.id) ? '展开子目录' : '收起子目录'"
+            :aria-label="collapsedFolders.has(folder.id) ? t('展开子目录') : t('收起子目录')"
             :aria-expanded="!collapsedFolders.has(folder.id)"
             @click.stop="toggleFolder(folder.id)"
           >

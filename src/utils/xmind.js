@@ -1,5 +1,6 @@
 import JSZip from 'jszip'
 import { createNode } from '../model/mindmap.js'
+import { t } from '../i18n'
 
 const CONTENT_NS = 'urn:xmind:xmap:xmlns:content:2.0'
 const XID_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz'
@@ -230,5 +231,5 @@ export async function parseXmindFile(file) {
     const parsed = parseXmlContent(await xmlEntry.async('string'), name)
     if (parsed) return parsed
   }
-  throw new Error('未找到可识别的 XMind 内容（content.json / content.xml）')
+  throw new Error(t('未找到可识别的 XMind 内容（content.json / content.xml）'))
 }
