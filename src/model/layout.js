@@ -235,6 +235,7 @@ function toRunItems(runs, base) {
       italic: base.italic || !!run.italic,
       underline: base.underline || !!run.underline,
       color: run.color || '',
+      fontSize: Number.parseFloat(run.fontSize) || 0,
       start: offset,
     }
     offset += run.text.length
@@ -256,13 +257,15 @@ function wrapRuns(runs, maxWidth, size, letterSpacing = 0, highlightRanges = [],
   }
   const addSegment = (run, text, hl) => {
     if (!text) return
-    const width = measureRendered(text, size, run.bold ? 700 : 500, letterSpacing)
+    const runSize = Number.parseFloat(run.fontSize) || size
+    const width = measureRendered(text, runSize, run.bold ? 700 : 500, letterSpacing)
     current.segments.push({
       text,
       bold: run.bold,
       italic: run.italic,
       underline: run.underline,
       color: run.color || '',
+      fontSize: runSize,
       hl,
       width,
     })
@@ -284,7 +287,8 @@ function wrapRuns(runs, maxWidth, size, letterSpacing = 0, highlightRanges = [],
         continue
       }
       const hl = isHighlighted(charIndex)
-      const charWidth = measure(ch, size, run.bold ? 700 : 500) + letterSpacing
+      const runSize = Number.parseFloat(run.fontSize) || size
+      const charWidth = measure(ch, runSize, run.bold ? 700 : 500) + letterSpacing
       if (current.width > 0 && current.width + charWidth > maxWidth) {
         flush()
         startLine()
@@ -1288,26 +1292,56 @@ function directRelationPath(from, to) {
 
 export function relationRoutes(relations, layout) {
   const list = relations || []
-  if (!list.length || !layout?.nodes?.length) return []
-  let routes = []
-  try {
-    routes = computeRelationRoutes(list, layout)
-  } catch (error) {
-    routes = []
-  }
-  // 兜底补齐：任何一条关系没有拿到路径，都补一条直连贝塞尔，保证线不会消失。
-  if (routes.length < list.length) {
-    const byId = layout.byId || new Map()
-    const have = new Set(routes.map((item) => item.id))
-    for (const relation of list) {
-      if (have.has(relation.id)) continue
-      const from = byId.get(relation.from)
-      const to = byId.get(relation.to)
-      const path = from && to ? directRelationPath(from, to) : ''
-      if (isDrawablePath(path)) routes.push({ id: relation.id, path })
-    }
+  const byId = layout?.byId || new Map()
+  const routes = []
+  for (const relation of list) {
+    const from = byId.get(relation.from)
+    const to = byId.get(relation.to)
+    if (!from || !to) continue
+    const path = relationCurvePath(from, to)
+    if (isDrawablePath(path)) routes.push({ id: relation.id, path })
   }
   return routes
+}
+
+/** 主流做法：端点取节点矩形边界，控制点沿边法线拉出，形成自然的三次贝塞尔。 */
+function relationCurvePath(from, to) {
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  const distance = Math.hypot(dx, dy) || 1
+  const horizontal = Math.abs(dx) >= Math.abs(dy)
+  const sign = horizontal ? (dx >= 0 ? 1 : -1) : dy >= 0 ? 1 : -1
+  const pull = Math.max(28, Math.min(140, distance * 0.4))
+  let x1
+  let y1
+  let x2
+  let y2
+  let c1x
+  let c1y
+  let c2x
+  let c2y
+  if (horizontal) {
+    x1 = from.x + (sign * from.w) / 2
+    y1 = from.y
+    x2 = to.x - (sign * to.w) / 2
+    y2 = to.y
+    c1x = x1 + sign * pull
+    c1y = y1
+    c2x = x2 - sign * pull
+    c2y = y2
+  } else {
+    x1 = from.x
+    y1 = from.y + (sign * from.h) / 2
+    x2 = to.x
+    y2 = to.y - (sign * to.h) / 2
+    c1x = x1
+    c1y = y1 + sign * pull
+    c2x = x2
+    c2y = y2 - sign * pull
+  }
+  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(
+    1
+  )} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`
 }
 
 function computeRelationRoutes(list, layout) {
@@ -1412,7 +1446,7 @@ export function computeLayout(root, options = {}) {
     if (cached) return cached
     const base = resolveBase(node, depth)
     const isRoot = depth === 0
-    const lineHeight = Math.round(base.fontSize * base.lineSpacing)
+    let lineHeight = Math.round(base.fontSize * base.lineSpacing)
     const compactMedia = mode === 'bubble'
 
     const resolveImage = () => {
@@ -1452,6 +1486,7 @@ export function computeLayout(root, options = {}) {
         rows: node.table.rows,
         cols: node.table.cols,
         cells: node.table.cells,
+        cellHtml: node.table.cellHtml,
         colWidths,
         rowHeights,
         aligns: node.table.aligns,
@@ -1543,6 +1578,17 @@ export function computeLayout(root, options = {}) {
       textWidth = Math.max(textWidth, ...lines.map((line) => line.width))
       content.push({ type: 'text', lines })
     }
+
+    let maxRunFont = base.fontSize
+    for (const block of content) {
+      if (block.type !== 'text') continue
+      for (const line of block.lines) {
+        for (const segment of line.segments) {
+          if (segment.fontSize > maxRunFont) maxRunFont = segment.fontSize
+        }
+      }
+    }
+    lineHeight = Math.round(maxRunFont * base.lineSpacing)
 
     const blockGap = 8
     const contentHeight = content.reduce((total, block, index) => {

@@ -1,8 +1,10 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { computeLayout, NODE_PAD_X, NODE_PAD_Y, relationRoutes } from '../model/layout'
-import { htmlHasFormatting, richToPlain } from '../model/rich'
+import { htmlHasFormatting, parseRich, richToPlain } from '../model/rich'
 import FormatBar from './FormatBar.vue'
+import NodeEditorOverlay from './NodeEditorOverlay.vue'
+import { editorActions, editorState } from '../editor/bridge'
 import { t } from '../i18n'
 import {
   addChild,
@@ -10,6 +12,13 @@ import {
   addSibling,
   beginEdit,
   cancelEdit,
+  commitNodeEditorContent,
+  consumeFreshEdit,
+  cancelNodeEditorEdit,
+  discardEmptyNode,
+  setNodeStyleLive,
+  historyFocus,
+  setNodeEditorLive,
   copySubtree,
   cutSubtree,
   editorSelection,
@@ -17,6 +26,7 @@ import {
   getSelected,
   hasClipboard,
   pasteSubtree,
+  recordHistory,
   removeNode,
   removeNodeImage,
   removeNodeTable,
@@ -37,18 +47,28 @@ import {
   undo,
   redo,
   updateNodeStyle,
-  updateNodeTable,
+  updateNodeTableLive,
+  updateRelationStyle,
 } from '../store/mindmap'
 
 const wrap = ref(null)
 const svg = ref(null)
 const sceneRef = ref(null)
 const editorRef = ref(null)
-// 编辑态下按编辑器实际内容撑开节点卡片，避免内容超出卡片。
+const nodeEditorRef = ref(null)
+// 编辑态下按编辑器实际内容撑开节点卡片；只在用户输入后才启用，避免刚进入编辑时尺寸跳动。
 const editorBox = ref({ w: 0, h: 0 })
+const editorAutoGrow = ref(false)
+const editorEmpty = ref(false)
+const editorPlaceholder = ref('')
+let freshEditActive = false
+let freshFallbackParagraphs = null
+let editorBaseSnapshot = ''
+// 当前装载进 Tiptap 浮层的节点；用于切换节点时可靠收尾上一次编辑会话。
+let editorNodeId = null
+let editorPendingStyle = null
 // 编辑浮层里光标所在段落，用于让格式栏的对齐按钮作用于当前段。
 const activeEditorLine = ref(0)
-const ZWSP = '\u200b'
 const INLINE_MEDIA_SELECTOR = '[data-inline-media]'
 const HIGHLIGHT_FILL = '#FDE047'
 
@@ -107,14 +127,32 @@ const editingNode = computed(() =>
   state.editingId ? layout.value.byId.get(state.editingId) || null : null
 )
 
-// 格式栏对齐状态跟随当前段落，而不是整个节点。
+// 格式栏对齐状态优先读取 ProseMirror 真实光标段落状态。
 const formatBarAlign = computed(() => {
   if (activeCellAlign()) return activeCellAlign()
+  if (state.editingId && editorState.active) return editorState.align || ''
   if (state.editingId && editingNode.value) {
     const paragraph = editingNode.value.paragraphs?.[activeEditorLine.value]
     return normalizeAlign(paragraph?.align, editingNode.value.align)
   }
   return selectedNode.value?.align || ''
+})
+
+const editingHighlightRanges = computed(
+  () => findNode(state.editingId)?.node?.style?.highlightRanges || []
+)
+
+const editingNodeStyle = computed(() => {
+  const node = editingNode.value
+  if (!node) return {}
+  return {
+    bold: node.bold,
+    italic: node.italic,
+    underline: node.underline,
+    color: node.textColor,
+    align: node.align,
+    fontSize: node.fontSize,
+  }
 })
 
 const backgroundFill = computed(() => {
@@ -166,7 +204,14 @@ function applyRelationPaths(relations, currentLayout) {
         routedById.get(relation.id) ||
         previous.get(relation.id) ||
         relationPlaceholder(relation, currentLayout)
-      return path && !/NaN|Infinity/.test(path) ? { id: relation.id, path } : null
+      if (!path || /NaN|Infinity/.test(path)) return null
+      return {
+        id: relation.id,
+        path,
+        color: relation.style?.color || '',
+        dash: !!relation.style?.dashed,
+        width: Number(relation.style?.width) || 0,
+      }
     })
     .filter(Boolean)
 }
@@ -205,7 +250,9 @@ function scheduleRelationRoutes() {
 watch(
   () => [
     layout.value,
-    (state.doc?.relations || []).map((relation) => `${relation.id}:${relation.from}>${relation.to}`).join('|'),
+    (state.doc?.relations || [])
+      .map((relation) => `${relation.id}:${relation.from}>${relation.to}:${JSON.stringify(relation.style || {})}`)
+      .join('|'),
   ],
   scheduleRelationRoutes,
   { immediate: true }
@@ -234,6 +281,25 @@ function deleteSelectedRelation() {
   selectedRelation.value = null
 }
 
+const RELATION_COLORS = ['#F59E0B', '#2563EB', '#16A34A', '#DC2626', '#7C3AED', '#64748B']
+
+const selectedRelationData = computed(() => {
+  const id = selectedRelation.value?.id
+  return id ? state.doc?.relations?.find((item) => item.id === id) || null : null
+})
+
+function setRelationColor(color) {
+  if (!selectedRelation.value) return
+  updateRelationStyle(selectedRelation.value.id, { color })
+}
+
+function toggleRelationDash() {
+  if (!selectedRelation.value) return
+  updateRelationStyle(selectedRelation.value.id, {
+    dashed: !selectedRelationData.value?.style?.dashed,
+  })
+}
+
 function tableCellX(node, col) {
   let x = node.table.x
   for (let index = 0; index < col; index += 1) x += node.table.colWidths[index]
@@ -253,22 +319,110 @@ function cellAlignOf(node, row, col) {
   return value === 'left' || value === 'right' ? value : 'center'
 }
 
+const CELL_TEXT_FONT = 11
+const cellRichCache = new Map()
+
 function cellLines(node, row, col) {
-  const text = String(node.table.cells?.[row]?.[col] ?? '')
-  const width = node.table.colWidths[col] || 84
-  const height = node.table.rowHeights[row] || 30
-  const maxChars = Math.max(1, Math.floor((width - 8) / 7))
+  const table = node.table
+  const width = table.colWidths[col] || 84
+  const height = table.rowHeights[row] || 30
+  const plain = String(table.cells?.[row]?.[col] ?? '')
+  const html = table.cellHtml?.[row]?.[col] || ''
+  const key = `${width}|${height}|${html}|${plain}`
+  const cached = cellRichCache.get(key)
+  if (cached) return cached
   const maxLines = Math.max(1, Math.floor((height - 4) / CELL_LINE_H))
-  const source = text.split('\n')
-  const kept = source.slice(0, maxLines)
-  return kept.map((line, index) => {
-    const lastKept = index === kept.length - 1
-    if (line.length > maxChars || (lastKept && source.length > maxLines)) {
-      const slice = line.length > maxChars ? line.slice(0, Math.max(0, maxChars - 1)) : line
-      return `${slice}…`
+  const maxWidth = Math.max(1, width - 8)
+  const runs = html
+    ? parseRich(html)
+    : plain
+      ? [
+          {
+            text: plain,
+            bold: false,
+            italic: false,
+            underline: false,
+            color: '',
+            fontSize: '',
+            highlight: false,
+          },
+        ]
+      : []
+  const lines = []
+  let current = { segments: [], width: 0 }
+  const pushLine = () => {
+    lines.push(current)
+    current = { segments: [], width: 0 }
+  }
+  for (const run of runs) {
+    const size = Number.parseFloat(run.fontSize) || CELL_TEXT_FONT
+    const charWidth = Math.max(2, size * 0.62)
+    for (const ch of Array.from(run.text || '')) {
+      if (ch === '\n') {
+        pushLine()
+        continue
+      }
+      if (current.width > 0 && current.width + charWidth > maxWidth) pushLine()
+      const last = current.segments[current.segments.length - 1]
+      if (
+        last &&
+        last.bold === !!run.bold &&
+        last.italic === !!run.italic &&
+        last.underline === !!run.underline &&
+        last.color === (run.color || '') &&
+        last.fontSize === size &&
+        last.highlight === !!run.highlight
+      ) {
+        last.text += ch
+        last.width += charWidth
+      } else {
+        current.segments.push({
+          text: ch,
+          bold: !!run.bold,
+          italic: !!run.italic,
+          underline: !!run.underline,
+          color: run.color || '',
+          fontSize: size,
+          highlight: !!run.highlight,
+          x: current.width,
+          width: charWidth,
+        })
+      }
+      current.width += charWidth
     }
-    return line
-  })
+  }
+  if (current.width > 0 || !lines.length) pushLine()
+  let result = lines
+  if (result.length > maxLines) {
+    result = result.slice(0, maxLines)
+    const last = result[result.length - 1]
+    if (last) {
+      last.segments.push({
+        text: '…',
+        bold: false,
+        italic: false,
+        underline: false,
+        color: '',
+        fontSize: CELL_TEXT_FONT,
+        highlight: false,
+        x: last.width,
+        width: CELL_TEXT_FONT * 0.62,
+      })
+      last.width += CELL_TEXT_FONT * 0.62
+    }
+  }
+  if (!result.length) result = [{ segments: [], width: 0 }]
+  cellRichCache.set(key, result)
+  if (cellRichCache.size > 400) cellRichCache.clear()
+  return result
+}
+
+function cellLineX(node, col, align, line) {
+  const width = node.table.colWidths[col] || 84
+  const left = tableCellX(node, col) + 6
+  if (align === 'left') return left
+  if (align === 'right') return left + width - 12 - line.width
+  return tableCellX(node, col) + width / 2 - line.width / 2
 }
 
 function tableCellTextX(node, col, align) {
@@ -394,7 +548,7 @@ function buildEditorHtml(node, record) {
   const body = compact
     ? `${blocks.join('')}${media.join('')}`
     : `${imageHtml ? media[0] : ''}${blocks.join('')}${tableHtml ? media[media.length - 1] : ''}`
-  return `${ZWSP}${body}${ZWSP}`
+  return body
 }
 
 // 把一个块内的换行拆成多段，用于提交时同步段落模型。
@@ -578,7 +732,27 @@ function startTableResize(event, node, edge, index = -1) {
     scale: node.table.scale || 1,
     colWidths: [...(source?.colWidths || node.table.colWidths)],
     rowHeights: [...(source?.rowHeights || node.table.rowHeights)],
+    // 拖拽开始时的整篇快照：整个拖拽只落一条撤销记录。
+    base: JSON.stringify(state.doc),
+    recorded: false,
   }
+}
+
+/** 拖拽中实时改表格尺寸；首次真正变化时才记撤销点，避免每帧一条历史。 */
+function applyTableResize(patch) {
+  const drag = tableDrag.value
+  if (!drag) return
+  const table = findNode(drag.id)?.node?.table
+  if (!table) return
+  const changed = Object.keys(patch).some(
+    (key) => JSON.stringify(table[key]) !== JSON.stringify(patch[key])
+  )
+  if (!changed) return
+  if (!drag.recorded) {
+    recordHistory(drag.base, drag.id)
+    drag.recorded = true
+  }
+  updateNodeTableLive(patch, drag.id)
 }
 
 function resizeTableByPointer(event) {
@@ -597,7 +771,7 @@ function resizeTableByPointer(event) {
       36,
       Math.min(320, drag.colWidths[index + 1] - (next - drag.colWidths[index]))
     )
-    updateNodeTable({ colWidths: widths }, drag.id)
+    applyTableResize({ colWidths: widths })
   } else if (drag.edge === 'row') {
     const index = drag.index
     if (index < 0 || index + 1 >= drag.rowHeights.length) return
@@ -608,19 +782,19 @@ function resizeTableByPointer(event) {
       24,
       Math.min(160, drag.rowHeights[index + 1] - (next - drag.rowHeights[index]))
     )
-    updateNodeTable({ rowHeights: heights }, drag.id)
+    applyTableResize({ rowHeights: heights })
   } else if (drag.edge === 'right') {
     const index = drag.colWidths.length - 1
     if (index < 0) return
     const widths = [...drag.colWidths]
     widths[index] = Math.max(36, Math.min(320, Math.round(drag.colWidths[index] + dx / scale)))
-    updateNodeTable({ colWidths: widths }, drag.id)
+    applyTableResize({ colWidths: widths })
   } else if (drag.edge === 'bottom') {
     const index = drag.rowHeights.length - 1
     if (index < 0) return
     const heights = [...drag.rowHeights]
     heights[index] = Math.max(24, Math.min(160, Math.round(drag.rowHeights[index] + dy)))
-    updateNodeTable({ rowHeights: heights }, drag.id)
+    applyTableResize({ rowHeights: heights })
   }
 }
 
@@ -628,16 +802,35 @@ const editorStyle = computed(() => {
   const node = editingNode.value
   if (!node) return null
   const radius = (node.depth === 0 ? 16 : node.depth === 1 ? 13 : 11) * view.k
+  const hasMedia = !!(node.image || node.table)
+  const textBlock = hasMedia ? node.textBlocks?.[0] : null
+  const lineHeight = Math.round(node.fontSize * node.lineSpacing)
+  // 有图片/表格时，编辑层覆盖文字与表格（图片仍由 SVG 显示），表格在 Tiptap 内直接编辑。
+  const textCenterY = textBlock ? node.y + (textBlock.textOffsetY || 0) : node.y
+  const textHeight = textBlock
+    ? Math.max(1, textBlock.lines.length) * node.lineHeight
+    : Math.max(lineHeight, node.lineHeight || lineHeight)
+  const textTop = hasMedia ? textCenterY - textHeight / 2 : node.y - node.h / 2
+  const tableBottom = node.table
+    ? node.y + node.table.y + node.table.height
+    : textTop + textHeight
+  const boxTop = hasMedia ? textTop : node.y - node.h / 2
+  const boxBottom = hasMedia ? Math.max(textTop + textHeight, tableBottom) : node.y + node.h / 2
+  const boxCenterY = (boxTop + boxBottom) / 2
+  const boxHeight = boxBottom - boxTop
   return {
     left: `${view.x + node.x * view.k}px`,
-    top: `${view.y + node.y * view.k}px`,
+    top: `${view.y + boxCenterY * view.k}px`,
     width: `${cardW(node) * view.k}px`,
     maxWidth: 'none',
-    minHeight: `${node.h * view.k}px`,
+    minHeight: `${boxHeight * view.k}px`,
     boxSizing: 'border-box',
     transform: 'translate(-50%, -50%)',
-    padding: `${NODE_PAD_Y * view.k}px ${NODE_PAD_X * view.k}px`,
+    padding: hasMedia
+      ? `0 ${NODE_PAD_X * view.k}px`
+      : `${NODE_PAD_Y * view.k}px ${NODE_PAD_X * view.k}px`,
     fontSize: `${node.fontSize * view.k}px`,
+    '--node-table-font-size': `${11 * view.k}px`,
     borderRadius: `${Math.max(6, radius)}px`,
     background: 'transparent',
     color: nodeTextColor(node),
@@ -658,12 +851,15 @@ function clamp(value, min, max) {
 
 function cardW(node) {
   if (state.editingId !== node.id) return node.w
-  return Math.max(node.w, editorBox.value.w / (view.k || 1))
+  if (!editorAutoGrow.value) return node.w
+  // 编辑内容宽度 + 左右内边距，保证文字不会压到卡片边缘。
+  return Math.max(node.w, editorBox.value.w / (view.k || 1) + NODE_PAD_X * 2)
 }
 
 function cardH(node) {
   if (state.editingId !== node.id) return node.h
-  return Math.max(node.h, editorBox.value.h / (view.k || 1))
+  if (!editorAutoGrow.value) return node.h
+  return Math.max(node.h, editorBox.value.h / (view.k || 1) + NODE_PAD_Y * 2)
 }
 
 function toggleSide(node) {
@@ -1841,10 +2037,72 @@ function syncEditorModel() {
   return paragraphs
 }
 
-function commitEdit() {
+function applyEditingNodeStyle(patch) {
   if (!state.editingId) return
-  const paragraphs = collectEditorParagraphs()
-  setNodeParagraphs(state.editingId, paragraphs)
+  editorPendingStyle = { ...(editorPendingStyle || {}), ...patch }
+  setNodeStyleLive(state.editingId, patch)
+}
+
+function editorPayload() {
+  return nodeEditorRef.value?.getPayload?.() || { paragraphs: [], highlightRanges: [] }
+}
+
+function editorPayloadEmpty(payload, node) {
+  const noText = !payload.paragraphs?.some((item) => String(item.text || '').trim())
+  return noText && !node?.image && !node?.table
+}
+
+/**
+ * 结束一次编辑会话：把编辑器最新内容合并成一条全局撤销记录。
+ * keepSelection 用于“切到别的节点”时静默收尾，不抢占新节点的选中态。
+ */
+function commitEditorSession(id, { keepSelection = false } = {}) {
+  if (!id) return false
+  const node = findNode(id)?.node
+  const payload = editorPayload()
+  if (freshEditActive && editorPayloadEmpty(payload, node)) {
+    freshEditActive = false
+    discardEmptyNode(id, { keepSelection })
+    editorBaseSnapshot = ''
+    editorPendingStyle = null
+    return false
+  }
+  freshEditActive = false
+  commitNodeEditorContent(
+    id,
+    payload.paragraphs,
+    payload.highlightRanges,
+    payload.table,
+    editorPendingStyle,
+    editorBaseSnapshot
+  )
+  editorBaseSnapshot = ''
+  editorPendingStyle = null
+  return true
+}
+
+function commitEdit() {
+  commitEditorSession(state.editingId)
+}
+
+function onEditorModelUpdate(payload) {
+  if (!state.editingId) return
+  setNodeEditorLive(state.editingId, payload.paragraphs, payload.highlightRanges, payload.table)
+}
+
+function onEditorMeasure({ w, h, user }) {
+  if (!state.editingId) return
+  editorBox.value = { w, h }
+  if (user) editorAutoGrow.value = true
+}
+
+function onEditorHistory() {
+  const id = state.editingId
+  if (!id) return
+  nextTick(() => {
+    const record = layout.value.byId.get(id)
+    if (record) focusNode(record)
+  })
 }
 
 function applyParagraphAlignToDom(index, value) {
@@ -1857,18 +2115,67 @@ function onEditorBlur() {
   commitEdit()
 }
 
+// 编辑中点击图片/表格（含单元格、缩放把手）时不要先结束编辑。
+function keepEditingForMedia() {
+  if (!state.editingId) return
+  suppressEditorBlur = true
+  setTimeout(() => {
+    suppressEditorBlur = false
+  }, 0)
+}
+
 function onCellBlur() {
   if (suppressEditorBlur) return
   commitCellEdit()
 }
 
 function cancelEditing() {
-  cancelEdit()
+  const id = state.editingId
+  if (id && freshEditActive) {
+    const node = findNode(id)?.node
+    if (editorPayloadEmpty(editorPayload(), node)) {
+      freshEditActive = false
+      discardEmptyNode(id)
+      editorBaseSnapshot = ''
+      editorPendingStyle = null
+      return
+    }
+  }
+  freshEditActive = false
+  if (editorBaseSnapshot && JSON.stringify(state.doc) !== editorBaseSnapshot) {
+    cancelNodeEditorEdit(editorBaseSnapshot)
+  } else {
+    cancelEdit()
+  }
+  editorBaseSnapshot = ''
+  editorPendingStyle = null
+}
+
+function editorIsEmpty() {
+  const el = editorRef.value
+  if (!el) return true
+  if (el.querySelector(INLINE_MEDIA_SELECTOR)) return false
+  return !el.textContent.replace(/\u200b/g, '').trim()
+}
+
+function isPlaceholderNode(node) {
+  const paragraphs =
+    Array.isArray(node.paragraphs) && node.paragraphs.length
+      ? node.paragraphs
+      : [{ text: node.text || '' }]
+  return paragraphs.every((item) => {
+    const text = String(item.text || '').trim()
+    return !text || text === '新主题'
+  })
 }
 
 function onEditorInput() {
+  editorAutoGrow.value = true
   captureEditorSelection()
   measureEditorBox()
+  const empty = editorIsEmpty()
+  editorEmpty.value = empty
+  editorPlaceholder.value = freshEditActive && empty ? '新主题' : ''
 }
 
 function measureEditorBox() {
@@ -2089,6 +2396,21 @@ function applyFormat({ type, value }) {
   const node = getSelected()
   if (!node) return
 
+  // 编辑态：所有行内格式交给 ProseMirror，工具栏状态也由它回读。
+  if (state.editingId && editorState.active) {
+    if (type === 'size') {
+      // 编辑态字号作用于当前选区；未选中时由编辑器扩展到整段。
+      editorActions.setFormat?.('size', value)
+      return
+    }
+    if (type === 'bg') {
+      applyEditingNodeStyle({ bg: value })
+      return
+    }
+    editorActions.setFormat?.(type, value)
+    return
+  }
+
   if (type === 'align') {
     if (cellEdit.value) {
       setTableCellAlign(cellEdit.value.row, cellEdit.value.col, value, cellEdit.value.nodeId)
@@ -2210,60 +2532,79 @@ function onKeyDown(event) {
 watch(
   () => state.editingId,
   async (id) => {
+    // 切换节点 / 退出编辑时先收尾上一个编辑会话，保证这次编辑不会因丢失焦点而漏记历史。
+    const previousId = editorNodeId
+    if (previousId && previousId !== id && editorBaseSnapshot) {
+      commitEditorSession(previousId, { keepSelection: true })
+    }
+    editorNodeId = id || null
+    editorAutoGrow.value = false
+    editorBox.value = { w: 0, h: 0 }
+    editorEmpty.value = false
+    editorPlaceholder.value = ''
+    freshFallbackParagraphs = null
+    editorPendingStyle = null
     if (!id) {
-      editorBox.value = { w: 0, h: 0 }
+      nodeEditorRef.value?.unload?.()
+      editorBaseSnapshot = ''
       return
     }
-    const node = findNode(id)?.node
-    if (!node) return
-    activeEditorLine.value = 0
+    editorBaseSnapshot = JSON.stringify(state.doc)
+    freshEditActive = consumeFreshEdit(id)
     const record = layout.value.byId.get(id)
+    const node = findNode(id)?.node
     await nextTick()
-    const el = editorRef.value
-    if (!el) return
     if (record) await focusNode(record)
     if (state.editingId !== id) return
-    el.innerHTML = buildEditorHtml(node, record)
-    el.focus()
-    const blocks = paragraphBlocks()
-    const last = blocks[blocks.length - 1]
-    if (last) placeCaret(last, false)
-    captureEditorSelection()
-    requestAnimationFrame(measureEditorBox)
+    nodeEditorRef.value?.load?.({
+      paragraphs: node?.paragraphs || [],
+      highlightRanges: node?.style?.highlightRanges || [],
+      table: node?.table || null,
+      scale: view.k,
+      nodeStyle: {
+        bold: record?.bold,
+        italic: record?.italic,
+        underline: record?.underline,
+        color: record?.textColor,
+        align: record?.align,
+        fontSize: record?.fontSize,
+      },
+      focusAtStart: freshEditActive,
+    })
   }
 )
 
-// 对齐调整后只同步段落实时样式，不重建 DOM，避免光标和输入法状态丢失。
+// 撤销/重做后把受影响节点重新居中，避免操作发生在屏幕外。
 watch(
-  () =>
-    `${state.editingId || ''}|${(editingNode.value?.paragraphs || [])
-      .map((paragraph) => paragraph.align)
-      .join(',')}`,
+  () => historyFocus.tick,
   () => {
-    if (!state.editingId) return
+    const id = historyFocus.id
+    if (!id) return
     nextTick(() => {
-      const paragraphs = editingNode.value?.paragraphs || []
-      paragraphBlocks().forEach((block, index) => {
-        block.style.textAlign = normalizeAlign(paragraphs[index]?.align)
-      })
+      const record = layout.value.byId.get(id)
+      if (!record) return
+      // 撤销/重做后把受影响节点设为当前选中，选中态与相关浮层/工具栏随之刷新。
+      select(id)
+      focusNode(record)
     })
   }
 )
 
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown)
-  window.addEventListener('selectionchange', captureEditorSelection)
   window.addEventListener('orientationchange', handleResizeFit)
   window.addEventListener('pointermove', onGlobalPointerMove)
   window.addEventListener('pointerup', onGlobalPointerUp)
   window.addEventListener('pointercancel', onGlobalPointerUp)
+  // 全局撤销/重做前先把进行中的编辑合并成一条记录，避免撤销后又被补记一次。
+  editorActions.commitEditing = commitEdit
   paintScene(view)
   requestAnimationFrame(() => fitView())
 })
 
 onBeforeUnmount(() => {
+  if (editorActions.commitEditing === commitEdit) editorActions.commitEditing = null
   window.removeEventListener('keydown', onKeyDown)
-  window.removeEventListener('selectionchange', captureEditorSelection)
   window.removeEventListener('orientationchange', handleResizeFit)
   window.removeEventListener('pointermove', onGlobalPointerMove)
   window.removeEventListener('pointerup', onGlobalPointerUp)
@@ -2322,7 +2663,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           markerHeight="7"
           orient="auto-start-reverse"
         >
-          <path d="M0 0L10 5L0 10Z" fill="var(--relation, #F59E0B)" />
+          <path d="M0 0L10 5L0 10Z" fill="context-stroke" />
         </marker>
       </defs>
 
@@ -2363,9 +2704,11 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             :d="relation.path"
             class="relation-line"
             fill="none"
-            stroke="var(--relation, #F59E0B)"
-            :stroke-width="selectedRelation?.id === relation.id ? 2.8 : 1.8"
-            stroke-dasharray="6 4"
+            :stroke="relation.color || 'var(--relation, #F59E0B)'"
+            :stroke-width="
+              relation.width || (selectedRelation?.id === relation.id ? 2.8 : 1.8)
+            "
+            :stroke-dasharray="relation.dash ? '7 5' : 'none'"
             stroke-linecap="round"
             marker-end="url(#relationArrow)"
             :opacity="selectedRelation?.id === relation.id ? 1 : 0.9"
@@ -2409,19 +2752,26 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             :height="cardH(node)"
             :rx="rectStyle(node).rx"
             :fill="rectStyle(node).fill"
-            :stroke="rectStyle(node).stroke"
-            :stroke-width="rectStyle(node).strokeWidth"
+            :stroke="
+              state.editingId === node.id
+                ? node.depth === 0
+                  ? theme.primary2
+                  : theme.primary
+                : rectStyle(node).stroke
+            "
+            :stroke-width="state.editingId === node.id ? 2 : rectStyle(node).strokeWidth"
             :filter="rectStyle(node).filter"
           />
 
           <image
-            v-if="node.image && state.editingId !== node.id"
+            v-if="node.image"
             :href="node.image.src"
             :x="node.image.x"
             :y="node.image.y"
             :width="node.image.w"
             :height="node.image.h"
             preserveAspectRatio="xMidYMid meet"
+            @pointerdown="keepEditingForMedia"
           />
 
           <template v-for="(block, blockIndex) in node.textBlocks" :key="`tb-${blockIndex}`">
@@ -2450,6 +2800,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                 :key="segmentIndex"
                 :font-weight="segment.bold ? 700 : 500"
                 :font-style="segment.italic ? 'italic' : 'normal'"
+                :font-size="segment.fontSize || node.fontSize"
                 :text-decoration="segment.underline ? 'underline' : 'none'"
                 :fill="segment.hl && node.depth <= 1 ? 'var(--node-text)' : segmentColor(node, segment)"
               >
@@ -2458,7 +2809,12 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             </text>
           </template>
 
-          <g v-if="node.table && state.editingId !== node.id" class="node-table">
+          <g
+            v-if="node.table"
+            class="node-table"
+            :opacity="state.editingId === node.id ? 0 : 1"
+            @pointerdown.capture="keepEditingForMedia"
+          >
             <rect
               :x="node.table.x"
               :y="node.table.y"
@@ -2479,33 +2835,54 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                   fill="transparent"
                   stroke="var(--line)"
                   stroke-width="1"
-                  @pointerdown.stop
-                  @click.stop="openCellEdit(node, rowIndex, colIndex)"
-                  @dblclick.stop.prevent="openCellEdit(node, rowIndex, colIndex)"
                 />
-                <text
+                <template
                   v-for="(line, lineIndex) in cellLines(node, rowIndex, colIndex)"
                   :key="`tc-text-${rowIndex}-${colIndex}-${lineIndex}`"
-                  :x="tableCellTextX(node, colIndex, cellAlignOf(node, rowIndex, colIndex))"
-                  :y="
-                    tableCellY(node, rowIndex) +
-                    node.table.rowHeights[rowIndex] / 2 +
-                    (lineIndex - (cellLines(node, rowIndex, colIndex).length - 1) / 2) * CELL_LINE_H
-                  "
-                  :text-anchor="
-                    cellAlignOf(node, rowIndex, colIndex) === 'left'
-                      ? 'start'
-                      : cellAlignOf(node, rowIndex, colIndex) === 'right'
-                        ? 'end'
-                        : 'middle'
-                  "
-                  dominant-baseline="central"
-                  font-size="11"
-                  fill="var(--node-text)"
-                  pointer-events="none"
                 >
-                  {{ line }}
-                </text>
+                  <rect
+                    v-for="(seg, segIndex) in line.segments"
+                    v-show="seg.highlight"
+                    :key="`tc-hl-${segIndex}`"
+                    :x="cellLineX(node, colIndex, cellAlignOf(node, rowIndex, colIndex), line) + seg.x"
+                    :y="
+                      tableCellY(node, rowIndex) +
+                      node.table.rowHeights[rowIndex] / 2 +
+                      (lineIndex - (cellLines(node, rowIndex, colIndex).length - 1) / 2) *
+                        CELL_LINE_H -
+                      5
+                    "
+                    :width="seg.width"
+                    :height="CELL_LINE_H - 2"
+                    :fill="HIGHLIGHT_FILL"
+                    fill-opacity="0.78"
+                    pointer-events="none"
+                  />
+                  <text
+                    :x="cellLineX(node, colIndex, cellAlignOf(node, rowIndex, colIndex), line)"
+                    :y="
+                      tableCellY(node, rowIndex) +
+                      node.table.rowHeights[rowIndex] / 2 +
+                      (lineIndex - (cellLines(node, rowIndex, colIndex).length - 1) / 2) *
+                        CELL_LINE_H
+                    "
+                    text-anchor="start"
+                    dominant-baseline="central"
+                    :font-size="CELL_TEXT_FONT"
+                    fill="var(--node-text)"
+                    pointer-events="none"
+                  >
+                    <tspan
+                      v-for="(seg, segIndex) in line.segments"
+                      :key="segIndex"
+                      :font-weight="seg.bold ? 700 : 500"
+                      :font-style="seg.italic ? 'italic' : 'normal'"
+                      :font-size="seg.fontSize || CELL_TEXT_FONT"
+                      :text-decoration="seg.underline ? 'underline' : 'none'"
+                      :fill="seg.color || 'var(--node-text)'"
+                    >{{ seg.text }}</tspan>
+                  </text>
+                </template>
               </template>
             </template>
             <g v-if="node.id === state.selectedId">
@@ -2691,6 +3068,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
       v-if="selectedNode && !state.readOnly"
       :node="selectedNode"
       :align="formatBarAlign"
+      :format="state.editingId ? editorState : null"
       @apply="applyFormat"
     />
 
@@ -2705,34 +3083,38 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
       :style="{ left: `${selectedRelation.x}px`, top: `${selectedRelation.y}px` }"
       @pointerdown.stop
     >
+      <div class="relation-style-row">
+        <button
+          v-for="color in RELATION_COLORS"
+          :key="color"
+          class="relation-color"
+          :class="{ active: (selectedRelationData?.style?.color || '#F59E0B') === color }"
+          :style="{ background: color }"
+          :title="t('关联线颜色')"
+          :aria-label="t('关联线颜色')"
+          @click="setRelationColor(color)"
+        ></button>
+      </div>
+      <button @click="toggleRelationDash">
+        {{ selectedRelationData?.style?.dashed ? t('改为实线') : t('改为虚线') }}
+      </button>
       <button @click="deleteSelectedRelation">{{ t('删除关联线') }}</button>
     </div>
 
-    <div v-if="editingNode" class="node-editor" :style="editorStyle">
-      <div
-        ref="editorRef"
-        class="node-editor-content"
-        contenteditable="true"
-        spellcheck="false"
-        @input="onEditorInput"
-        @keydown="onEditorKeyDown"
-        @paste="onEditorPaste"
-        @keyup="captureEditorSelection"
-        @pointerdown="onEditorPointerDown"
-        @pointerup="captureEditorSelection"
-        @blur="onEditorBlur"
-      ></div>
-    </div>
-
-    <div v-if="cellEditorStyle" class="cell-editor" :style="cellEditorStyle">
-      <textarea
-        ref="cellInputRef"
-        v-model="cellText"
-        class="cell-editor-input"
-        spellcheck="false"
-        @keydown="onCellKeyDown"
-        @blur="onCellBlur"
-      ></textarea>
+    <div
+      class="node-editor"
+      :class="{ 'node-editor-idle': !editingNode }"
+      :style="editingNode ? editorStyle : null"
+    >
+      <NodeEditorOverlay
+        ref="nodeEditorRef"
+        @update="onEditorModelUpdate"
+        @measure="onEditorMeasure"
+        @commit="commitEdit"
+        @cancel="cancelEditing"
+        @blur="commitEdit"
+        @history="onEditorHistory"
+      />
     </div>
 
     <div v-if="menu.visible" class="node-menu-mask" @pointerdown.prevent="closeNodeMenu"></div>

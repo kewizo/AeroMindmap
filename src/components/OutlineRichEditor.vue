@@ -5,13 +5,15 @@ import {
   cellSelection,
   findNode,
   pushHistory,
+  recordHistory,
   removeNodeImage,
   removeNodeTable,
   select,
   setNodeRichLive,
   setNodeTextLive,
   setTableCell,
-  updateNodeTable,
+  state,
+  updateNodeTableLive,
 } from '../store/mindmap'
 
 const props = defineProps({
@@ -299,7 +301,7 @@ function onFocus() {
   if (props.readonly) return
   if (focused) return
   focused = true
-  pushHistory()
+  pushHistory(props.node.id)
 }
 
 function onBlur() {
@@ -600,10 +602,29 @@ function startTableDrag(event, handle) {
     scale: totalW > 0 ? Math.max(0.05, Math.min(1, shownW / totalW)) : 1,
     colWidths,
     rowHeights,
+    // 拖拽开始时的文档快照：整个拖拽只落一条撤销记录。
+    base: JSON.stringify(state.doc),
+    recorded: false,
   }
   window.addEventListener('pointermove', onTableDragMove)
   window.addEventListener('pointerup', onTableDragEnd)
   window.addEventListener('pointercancel', onTableDragEnd)
+}
+
+function applyDragSize(patch) {
+  const drag = dragging
+  if (!drag) return
+  const table = currentModel()?.table
+  if (!table) return
+  const changed = Object.keys(patch).some(
+    (key) => JSON.stringify(table[key]) !== JSON.stringify(patch[key])
+  )
+  if (!changed) return
+  if (!drag.recorded) {
+    recordHistory(drag.base, props.node.id)
+    drag.recorded = true
+  }
+  updateNodeTableLive(patch, props.node.id)
 }
 
 function onTableDragMove(event) {
@@ -618,7 +639,7 @@ function onTableDragMove(event) {
       36,
       Math.min(320, drag.colWidths[drag.index + 1] - (next - drag.colWidths[drag.index]))
     )
-    updateNodeTable({ colWidths: widths }, props.node.id)
+    applyDragSize({ colWidths: widths })
     applyTableDom(widths, null, drag.scale)
   } else {
     const heights = [...drag.rowHeights]
@@ -629,7 +650,7 @@ function onTableDragMove(event) {
       24,
       Math.min(160, drag.rowHeights[drag.index + 1] - (next - drag.rowHeights[drag.index]))
     )
-    updateNodeTable({ rowHeights: heights }, props.node.id)
+    applyDragSize({ rowHeights: heights })
     applyTableDom(null, heights, drag.scale)
   }
 }

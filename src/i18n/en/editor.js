@@ -81,4 +81,12 @@ export default {
   粘贴: 'Paste',
   关联线: 'Relationship',
   删除: 'Delete',
+  表格操作: 'Table actions',
+  上方插入行: 'Insert row above',
+  下方插入行: 'Insert row below',
+  左侧插入列: 'Insert column left',
+  右侧插入列: 'Insert column right',
+  删除行: 'Delete row',
+  删除列: 'Delete column',
+  调整行高: 'Resize row height',
 }

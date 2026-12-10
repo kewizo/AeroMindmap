@@ -1,0 +1,47 @@
+import { reactive } from 'vue'
+
+// 编辑器 → 外部工具栏 / 撤销按钮的共享状态与命令桥。
+// 避免 FormatBar、BottomToolbar、TopBar 各自维护一份格式状态。
+export const editorState = reactive({
+  active: false,
+  bold: false,
+  italic: false,
+  underline: false,
+  color: '',
+  align: '',
+  fontSize: '',
+  highlight: false,
+  canUndo: false,
+  canRedo: false,
+})
+
+export const editorActions = {
+  undo: null,
+  redo: null,
+  // 由画布注册：全局撤销前先把进行中的编辑会话合并成一条记录。
+  commitEditing: null,
+  setFormat: null,
+  toggleHighlight: null,
+  lineBreak: null,
+  focus: null,
+}
+
+export function resetEditorState() {
+  editorState.active = false
+  editorState.bold = false
+  editorState.italic = false
+  editorState.underline = false
+  editorState.color = ''
+  editorState.align = ''
+  editorState.fontSize = ''
+  editorState.highlight = false
+  editorState.canUndo = false
+  editorState.canRedo = false
+  editorActions.undo = null
+  editorActions.redo = null
+  editorActions.commitEditing = null
+  editorActions.setFormat = null
+  editorActions.toggleHighlight = null
+  editorActions.lineBreak = null
+  editorActions.focus = null
+}

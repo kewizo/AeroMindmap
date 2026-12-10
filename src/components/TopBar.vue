@@ -2,11 +2,12 @@
 import { computed } from 'vue'
 import { t } from '../i18n'
 import { redo, setEditorMode, state, toggleReadOnly, undo } from '../store/mindmap'
+import { editorState } from '../editor/bridge'
 
 defineEmits(['back', 'open-settings'])
 
-const canUndo = computed(() => state.history.length > 0)
-const canRedo = computed(() => state.future.length > 0)
+const canUndo = computed(() => state.history.length > 0 || (editorState.active && editorState.canUndo))
+const canRedo = computed(() => state.future.length > 0 || (editorState.active && editorState.canRedo))
 const isOutline = computed(() => state.editorMode === 'outline')
 
 function toggleMode() {

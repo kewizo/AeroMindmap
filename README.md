@@ -93,7 +93,7 @@ cd android
 ## 版本信息
 
 - applicationId / namespace：`com.aeromindmap.app`
-- versionName：由 `.github/workflows/android.yml` 顶部的 `APP_VERSION` 定义（当前 `1.0.5`），云打包时注入 gradle 并同步到 `package.json`；本地构建回退为 `1.0.5`。
+- versionName：由 `.github/workflows/android.yml` 顶部的 `APP_VERSION` 定义（当前 `1.0.8`），云打包时注入 gradle 并同步到 `package.json`；本地构建回退为 `1.0.8`。
 - versionCode：云打包自动取 `1000 + GitHub run number`，无需手改；本地构建回退为 `2`。
 
 发版时只需修改 yml 顶部的 `APP_VERSION`，gradle 的 `versionName` 与 APK 产物名（`AeroMindmap-<版本>.apk`）会自动保持一致。

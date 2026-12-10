@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import NodeAdjustSheet from './NodeAdjustSheet.vue'
 import { t } from '../i18n'
+import { editorActions, editorState } from '../editor/bridge'
 import {
   addChild,
   addSibling,
@@ -30,11 +31,54 @@ const tablePickerOpen = ref(false)
 const tableRows = ref(3)
 const tableCols = ref(3)
 
+// 键盘高度：iOS Safari 只缩 visualViewport 不缩布局视口，用差值把底部栏顶到键盘上方。
+const keyboardInset = ref(0)
+let viewportRaf = 0
+
+function measureKeyboardInset() {
+  viewportRaf = 0
+  if (typeof window === 'undefined') return
+  const viewport = window.visualViewport
+  const layoutHeight = window.innerHeight || document.documentElement.clientHeight || 0
+  const visibleHeight = viewport?.height || layoutHeight
+  const offsetTop = viewport?.offsetTop || 0
+  const raw = layoutHeight - visibleHeight - offsetTop
+  // 小于 90px 的多为地址栏收缩等浏览器 UI 变化，不当作键盘，避免底部栏抖动。
+  const inset = raw > 90 ? Math.round(raw) : 0
+  if (Math.abs(inset - keyboardInset.value) > 1) keyboardInset.value = inset
+}
+
+function scheduleViewportMeasure() {
+  if (viewportRaf) return
+  viewportRaf = requestAnimationFrame(measureKeyboardInset)
+}
+
+const dockStyle = computed(() =>
+  keyboardInset.value > 0
+    ? { bottom: `calc(${keyboardInset.value + 14}px + env(safe-area-inset-bottom))` }
+    : null
+)
+
+onMounted(() => {
+  window.visualViewport?.addEventListener('resize', scheduleViewportMeasure)
+  window.visualViewport?.addEventListener('scroll', scheduleViewportMeasure)
+  window.addEventListener('resize', scheduleViewportMeasure)
+  window.addEventListener('orientationchange', scheduleViewportMeasure)
+  scheduleViewportMeasure()
+})
+
 const selectedHit = computed(() => findNode(state.selectedId))
 const selected = computed(() => selectedHit.value?.node || null)
 const canSibling = computed(() => !!selectedHit.value?.parent)
 const hasChildren = computed(() => !!selected.value?.children?.length)
-const highlighted = computed(() => !!selected.value?.style?.highlightRanges?.length)
+const highlighted = computed(() =>
+  state.editingId && editorState.active
+    ? editorState.highlight
+    : !!selected.value?.style?.highlightRanges?.length
+)
+
+// 只有内容确实分成多行（存在 hardBreak / 多段）时才让换行按钮高亮。
+const hasLineBreak = computed(() => (selected.value?.paragraphs?.length || 0) > 1)
 const canAdjust = computed(() => !!selected.value?.image || !!selected.value?.table)
 
 function insertBreakIntoCell() {
@@ -81,12 +125,13 @@ function insertLineBreak(event) {
   if (insertBreakIntoCell()) return
   if (!selected.value) return
   const id = state.selectedId
-  if (state.editingId === id) {
-    insertBreakIntoEditor()
+  // 编辑中直接交给 ProseMirror 插入硬换行，内容与工具栏状态同步。
+  if (state.editingId === id && editorState.active && editorActions.lineBreak) {
+    editorActions.lineBreak()
     return
   }
   beginEdit(id)
-  nextTick(() => insertBreakIntoEditor())
+  setTimeout(() => editorActions.lineBreak?.(), 60)
 }
 const letterSpacing = computed(() => Number(selected.value?.style?.letterSpacing) || 0)
 const lineSpacing = computed(() => {
@@ -127,6 +172,11 @@ function captureLiveSelection() {
 
 function toggleHighlight() {
   if (!selected.value) return
+  // 编辑中交给 ProseMirror，让荧光进入编辑器自己的撤销栈。
+  if (state.editingId && editorState.active && editorActions.toggleHighlight) {
+    editorActions.toggleHighlight()
+    return
+  }
   const editing = !!state.editingId && state.editingId === state.selectedId
   const range =
     editing && editorSelection.id === state.selectedId
@@ -197,6 +247,11 @@ watch(
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocPointerDown, true)
+  window.visualViewport?.removeEventListener('resize', scheduleViewportMeasure)
+  window.visualViewport?.removeEventListener('scroll', scheduleViewportMeasure)
+  window.removeEventListener('resize', scheduleViewportMeasure)
+  window.removeEventListener('orientationchange', scheduleViewportMeasure)
+  if (viewportRaf) cancelAnimationFrame(viewportRaf)
 })
 
 function onImageChange(event) {
@@ -240,7 +295,7 @@ function removeLink() {
 </script>
 
 <template>
-  <div class="bottom-dock">
+  <div class="bottom-dock" :style="dockStyle">
     <div v-if="moreOpen" class="more-mask" @pointerdown="closeMore"></div>
 
     <div v-if="moreOpen" ref="morePanel" class="more-popover" @pointerdown.stop>
@@ -334,6 +389,7 @@ function removeLink() {
 
       <button
         class="tool-btn"
+        :class="{ active: hasLineBreak }"
         :title="t('节点内换行')"
         :aria-label="t('节点内换行')"
         :disabled="state.readOnly || !selected"
@@ -364,6 +420,7 @@ function removeLink() {
 
       <button
         class="tool-btn tool-char-btn"
+        :class="{ active: canAdjust }"
         :title="t('调整图片或表格')"
         :aria-label="t('调整图片或表格')"
         :disabled="state.readOnly || !canAdjust"

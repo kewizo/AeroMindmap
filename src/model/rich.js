@@ -22,6 +22,8 @@ function cleanStyle(styleText) {
     const value = declaration.slice(index + 1).trim()
     if (!value) continue
     if (prop === 'color' && COLOR_PATTERN.test(value)) output.push(`color:${value}`)
+    else if (prop === 'font-size' && /^\d+(?:\.\d+)?px$/i.test(value))
+      output.push(`font-size:${value}`)
     else if (prop === 'font-weight' && /^(bold|normal|[1-9]00)$/i.test(value)) output.push(`font-weight:${value}`)
     else if (prop === 'font-style' && /^(italic|normal)$/i.test(value)) output.push(`font-style:${value}`)
     else if (prop === 'text-decoration' && /^(underline|none)$/i.test(value)) output.push(`text-decoration:${value}`)
@@ -201,7 +203,9 @@ export function parseRich(html) {
   const root = parseFragment(html)
   if (!root) {
     const plain = String(html ?? '').replace(/<[^>]*>/g, '')
-    return plain ? [{ text: plain, bold: false, italic: false, underline: false, color: '' }] : []
+    return plain
+      ? [{ text: plain, bold: false, italic: false, underline: false, color: '', fontSize: '', highlight: false }]
+      : []
   }
 
   const runs = []
@@ -213,7 +217,9 @@ export function parseRich(html) {
       last.bold === style.bold &&
       last.italic === style.italic &&
       last.underline === style.underline &&
-      last.color === style.color
+      last.color === style.color &&
+      last.fontSize === style.fontSize &&
+      last.highlight === style.highlight
     ) {
       last.text += text
     } else {
@@ -242,11 +248,13 @@ export function parseRich(html) {
     if (tag === 'B' || tag === 'STRONG') next = { ...style, bold: true }
     else if (tag === 'I' || tag === 'EM') next = { ...style, italic: true }
     else if (tag === 'U') next = { ...style, underline: true }
+    else if (tag === 'MARK') next = { ...style, highlight: true }
     else if (tag === 'SPAN') {
       const raw = (node.getAttribute('style') || '').toLowerCase()
       const computed = node.style
       next = { ...style }
       if (computed?.color) next.color = computed.color
+      if (computed?.fontSize) next.fontSize = computed.fontSize
       if (computed?.fontWeight === 'bold' || Number(computed?.fontWeight) >= 600 || raw.includes('font-weight:bold')) {
         next.bold = true
       }
@@ -257,7 +265,14 @@ export function parseRich(html) {
   }
 
   for (const child of root.childNodes) {
-    walk(child, { bold: false, italic: false, underline: false, color: '' })
+    walk(child, {
+      bold: false,
+      italic: false,
+      underline: false,
+      color: '',
+      fontSize: '',
+      highlight: false,
+    })
   }
   return runs
 }

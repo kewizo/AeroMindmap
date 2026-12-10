@@ -41,6 +41,34 @@ function escapeParagraphText(value) {
     .replace(/>/g, '&gt;')
 }
 
+/** 节点表格数据归一化：cells 保存纯文本，cellHtml 保存单元格富文本（无则回退纯文本）。 */
+export function normalizeTable(table) {
+  if (!table || typeof table !== 'object') return null
+  const rows = Math.max(1, Math.min(20, Math.round(Number(table.rows) || 0)))
+  const cols = Math.max(1, Math.min(20, Math.round(Number(table.cols) || 0)))
+  const cells = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => String(table.cells?.[r]?.[c] ?? ''))
+  )
+  const cellHtml = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) =>
+      typeof table.cellHtml?.[r]?.[c] === 'string' ? table.cellHtml[r][c] : ''
+    )
+  )
+  const colWidths = Array.from({ length: cols }, (_, c) =>
+    Math.max(36, Math.min(320, Math.round(Number(table.colWidths?.[c]) || 84)))
+  )
+  const rowHeights = Array.from({ length: rows }, (_, r) =>
+    Math.max(24, Math.min(160, Math.round(Number(table.rowHeights?.[r]) || 30)))
+  )
+  const aligns = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => {
+      const value = table.aligns?.[r]?.[c]
+      return value === 'left' || value === 'right' ? value : 'center'
+    })
+  )
+  return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns }
+}
+
 export function normalizeParagraphs(list, fallbackAlign = 'center') {
   const source = Array.isArray(list) ? list : []
   const fallback = isValidAlign(fallbackAlign) ? fallbackAlign : 'center'
@@ -210,15 +238,7 @@ export function cloneNode(node) {
     style,
     rich: paragraphsToRich(paragraphs),
     image: node.image && node.image.src ? { ...node.image } : null,
-    table: node.table
-      ? {
-          ...node.table,
-          cells: (node.table.cells || []).map((row) => [...row]),
-          colWidths: [...(node.table.colWidths || [])],
-          rowHeights: [...(node.table.rowHeights || [])],
-          aligns: (node.table.aligns || []).map((row) => [...row]),
-        }
-      : null,
+    table: normalizeTable(node.table),
     link: node.link || '',
     note: typeof node.note === 'string' ? node.note : '',
     children: (node.children || []).map(cloneNode),
@@ -263,24 +283,7 @@ export function normalizeNode(node) {
     node.image.displayW = Math.max(24, Number(node.image.displayW) || 0)
   }
   if (node.table && typeof node.table === 'object') {
-    const rows = Math.max(1, Math.min(20, Math.round(Number(node.table.rows) || 0)))
-    const cols = Math.max(1, Math.min(20, Math.round(Number(node.table.cols) || 0)))
-    const cells = Array.from({ length: rows }, (_, r) =>
-      Array.from({ length: cols }, (_, c) => String(node.table.cells?.[r]?.[c] ?? ''))
-    )
-    const colWidths = Array.from({ length: cols }, (_, c) =>
-      Math.max(36, Math.min(320, Math.round(Number(node.table.colWidths?.[c]) || 84)))
-    )
-    const rowHeights = Array.from({ length: rows }, (_, r) =>
-      Math.max(24, Math.min(160, Math.round(Number(node.table.rowHeights?.[r]) || 30)))
-    )
-    const aligns = Array.from({ length: rows }, (_, r) =>
-      Array.from({ length: cols }, (_, c) => {
-        const value = node.table.aligns?.[r]?.[c]
-        return value === 'left' || value === 'right' ? value : 'center'
-      })
-    )
-    node.table = { rows, cols, cells, colWidths, rowHeights, aligns }
+    node.table = normalizeTable(node.table)
   } else {
     node.table = null
   }

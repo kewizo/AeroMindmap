@@ -1,4 +1,5 @@
 import { reactive, watch } from 'vue'
+import { editorActions, editorState } from '../editor/bridge'
 import {
   applyParagraphsToNode,
   cloneNode,
@@ -13,6 +14,7 @@ import {
   normalizeFolder,
   normalizeHighlightRanges,
   normalizeParagraphs,
+  normalizeTable,
   paragraphsToRich,
   paragraphsToText,
   uid,
@@ -132,6 +134,8 @@ export const clipboard = reactive({ node: null })
 
 /* 编辑态最近一次的文字选区（字符偏移），供工具栏高亮使用 */
 export const editorSelection = reactive({ id: null, start: 0, end: 0 })
+// 撤销/重做后需要重新聚焦的节点（供画布居中显示）。
+export const historyFocus = reactive({ id: null, tick: 0 })
 // 大纲/画布共用的单元格编辑态：对齐等操作需要按当前单元格生效。
 export const cellSelection = reactive({ id: null, row: -1, col: -1 })
 
@@ -261,25 +265,36 @@ function snapshot() {
   return JSON.stringify(state.doc)
 }
 
+// 历史记录统一为 { snapshot, focusId }：focusId 是这次改动所在的节点，
+// 撤销/重做后据此选中并居中，避免操作发生在屏幕外或跨节点时定位到错误节点。
+function pushHistorySnapshot(base, focusId = state.selectedId) {
+  if (!base) return
+  state.history.push({ snapshot: base, focusId: focusId || null })
+  if (state.history.length > 80) state.history.shift()
+  state.future.length = 0
+}
+
 function touch() {
   if (state.doc) state.doc.updatedAt = Date.now()
 }
 
-function commit(mutate) {
+function commit(mutate, focusId = state.selectedId) {
   // 只读模式（打开已有文档的默认状态）下禁止一切结构性/内容修改。
   if (!state.doc || state.readOnly) return
-  state.history.push(snapshot())
-  if (state.history.length > 80) state.history.shift()
-  state.future.length = 0
+  pushHistorySnapshot(snapshot(), focusId)
   mutate()
   touch()
 }
 
-export function pushHistory() {
+export function pushHistory(focusId = state.selectedId) {
   if (!state.doc || state.readOnly) return
-  state.history.push(snapshot())
-  if (state.history.length > 80) state.history.shift()
-  state.future.length = 0
+  pushHistorySnapshot(snapshot(), focusId)
+}
+
+/** 拖拽等“先实时写入、结束时才落历史”的场景：用拖拽前快照补一条撤销记录。 */
+export function recordHistory(baseSnapshot, focusId = state.selectedId) {
+  if (!state.doc || state.readOnly) return
+  pushHistorySnapshot(baseSnapshot || snapshot(), focusId)
 }
 
 function ensureSelection() {
@@ -784,31 +799,46 @@ export function documentNodeCount(doc) {
 
 /* ------------------------------ 节点操作 ------------------------------ */
 
+// 新建节点首次进入编辑时的一次性标记：只用于清空“新主题”占位，不影响已有内容。
+let freshEditId = null
+
+export function markFreshEdit(id) {
+  freshEditId = id || null
+}
+
+export function consumeFreshEdit(id) {
+  if (!id || freshEditId !== id) return false
+  freshEditId = null
+  return true
+}
+
 export function addChild(parentId = state.selectedId, startEditing = true) {
   const hit = findNode(parentId)
   const parent = hit?.node || state.doc?.root
   if (!parent) return null
-  const node = createNode('新主题')
+  const node = createNode('')
   commit(() => {
     parent.children.push(node)
     parent.collapsed = false
-  })
+  }, node.id)
   state.selectedId = node.id
   state.editingId = startEditing ? node.id : null
+  if (startEditing) markFreshEdit(node.id)
   return node.id
 }
 
 export function addSibling(id = state.selectedId, startEditing = true) {
   const hit = findNode(id)
   if (!hit || !hit.parent) return null
-  const node = createNode('新主题')
+  const node = createNode('')
   const siblings = hit.parent.children
   const index = siblings.indexOf(hit.node)
   commit(() => {
     siblings.splice(index + 1, 0, node)
-  })
+  }, node.id)
   state.selectedId = node.id
   state.editingId = startEditing ? node.id : null
+  if (startEditing) markFreshEdit(node.id)
   return node.id
 }
 
@@ -829,7 +859,7 @@ export function moveNode(id, targetId) {
     if (index >= 0) parent.children.splice(index, 1)
     targetHit.node.children.push(hit.node)
     targetHit.node.collapsed = false
-  })
+  }, id)
   state.selectedId = id
   state.editingId = null
   return true
@@ -852,7 +882,7 @@ export function moveNodeTo(id, parentId, index) {
     if (oldIndex >= 0) oldParent.children.splice(oldIndex, 1)
     targetHit.node.children.splice(insertIndex, 0, hit.node)
     targetHit.node.collapsed = false
-  })
+  }, id)
   state.selectedId = id
   state.editingId = null
   return true
@@ -870,7 +900,7 @@ export function reorderSibling(id, targetId) {
   commit(() => {
     parent.children.splice(from, 1)
     parent.children.splice(to, 0, hit.node)
-  })
+  }, id)
   state.selectedId = id
   state.editingId = null
   return true
@@ -894,7 +924,7 @@ export function removeNode(id = state.selectedId) {
         (relation) => !removed.has(relation.from) && !removed.has(relation.to)
       )
     }
-  })
+  }, parent.id)
   state.selectedId = parent.id
   state.editingId = null
 }
@@ -938,7 +968,7 @@ export function setText(id, text) {
         hit.node.image = null
         hit.node.table = null
       }
-    })
+    }, id)
   }
   state.editingId = null
 }
@@ -964,7 +994,7 @@ export function setRich(id, html) {
   const nextText = paragraphsToText(list)
   const nextRich = paragraphsToRich(list)
   if (hit.node.text !== nextText || hit.node.rich !== nextRich) {
-    commit(() => writeParagraphs(hit.node, list))
+    commit(() => writeParagraphs(hit.node, list), id)
   }
   state.editingId = null
 }
@@ -980,7 +1010,7 @@ export function setNodeParagraphs(id, paragraphs) {
     state.editingId = null
     return
   }
-  commit(() => writeParagraphs(hit.node, list))
+  commit(() => writeParagraphs(hit.node, list), id)
   state.editingId = null
 }
 
@@ -997,6 +1027,130 @@ export function setNodeParagraphsLive(id, paragraphs) {
   touch()
 }
 
+/** 编辑器实时同步：段落 + 荧光范围 + 表格一起写入，不产生历史记录。 */
+export function setNodeEditorLive(id, paragraphs, highlightRanges, table) {
+  if (state.readOnly) return
+  const hit = findNode(id)
+  if (!hit) return
+  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const nextText = paragraphsToText(list)
+  const nextRich = paragraphsToRich(list)
+  const nextRanges = normalizeHighlightRanges(highlightRanges, nextText.length)
+  const prevRanges = normalizeHighlightRanges(hit.node.style?.highlightRanges, nextText.length)
+  const nextTable = table === undefined ? hit.node.table : normalizeTable(table)
+  const tableChanged =
+    JSON.stringify(nextTable || null) !== JSON.stringify(hit.node.table || null)
+  if (
+    hit.node.text === nextText &&
+    hit.node.rich === nextRich &&
+    JSON.stringify(prevRanges) === JSON.stringify(nextRanges) &&
+    !tableChanged
+  ) {
+    return
+  }
+  writeParagraphs(hit.node, list)
+  hit.node.style = { ...hit.node.style, highlightRanges: nextRanges }
+  if (tableChanged) hit.node.table = nextTable || null
+  touch()
+}
+
+/** 编辑期间的节点级样式实时预览，不产生历史记录。 */
+export function setNodeStyleLive(id, patch) {
+  if (state.readOnly) return
+  const hit = findNode(id)
+  if (!hit || !patch) return
+  hit.node.style = { ...hit.node.style, ...patch }
+  touch()
+}
+
+// 历史比较签名：忽略 updatedAt（每次写入都会刷新），只比较文档真实内容。
+function historySignature(raw) {
+  if (!raw) return ''
+  try {
+    const data = JSON.parse(raw)
+    data.updatedAt = 0
+    return JSON.stringify(data)
+  } catch {
+    return String(raw)
+  }
+}
+
+/** 提交编辑器内容：一次提交同时写入段落、荧光范围、表格与待提交样式，只产生一条撤销记录。 */
+export function commitNodeEditorContent(
+  id,
+  paragraphs,
+  highlightRanges,
+  table,
+  stylePatch = null,
+  baseSnapshot = ''
+) {
+  const hit = findNode(id)
+  if (!hit) {
+    if (state.editingId === id) state.editingId = null
+    return
+  }
+  // 编辑过程中内容已实时写入 state.doc（保持画面同步）。先判断“当前文档”是否已偏离
+  // 进入编辑前的快照：没有偏离说明只是进出编辑，不写数据也不留撤销记录。
+  const changed = baseSnapshot
+    ? historySignature(baseSnapshot) !== historySignature(snapshot())
+    : true
+  if (!changed) {
+    if (state.editingId === id) state.editingId = null
+    return
+  }
+  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const nextText = paragraphsToText(list)
+  const nextRanges = normalizeHighlightRanges(highlightRanges, nextText.length)
+  const nextTable = table === undefined ? hit.node.table : normalizeTable(table)
+  writeParagraphs(hit.node, list)
+  hit.node.table = nextTable || null
+  hit.node.style = {
+    ...hit.node.style,
+    highlightRanges: nextRanges,
+    ...(stylePatch || {}),
+  }
+  // 文字、格式、表格单元格内容、行高改动全部合并进同一条文件级撤销记录。
+  if (baseSnapshot) pushHistorySnapshot(baseSnapshot, id)
+  touch()
+  if (state.editingId === id) state.editingId = null
+}
+
+/** 取消编辑：整体回滚到进入编辑前的快照，不留历史记录。 */
+export function cancelNodeEditorEdit(baseSnapshot) {
+  if (!baseSnapshot) {
+    state.editingId = null
+    return
+  }
+  const next = JSON.parse(baseSnapshot)
+  const index = state.docs.findIndex((item) => item.id === next.id)
+  if (index >= 0) state.docs[index] = next
+  state.doc = next
+  state.editingId = null
+  if (!findNode(state.selectedId)) state.selectedId = next.root?.id || null
+  touch()
+}
+
+/** 丢弃刚创建、从未输入内容的空节点，不留下撤销噪音。 */
+export function discardEmptyNode(id, options = {}) {
+  const hit = findNode(id)
+  if (!hit?.parent) return
+  const index = hit.parent.children.findIndex((item) => item.id === id)
+  if (index >= 0) hit.parent.children.splice(index, 1)
+  if (Array.isArray(state.doc?.relations)) {
+    state.doc.relations = state.doc.relations.filter(
+      (relation) => relation.from !== id && relation.to !== id
+    )
+  }
+  // 切换节点时静默丢弃：不抢占新节点的选中态与编辑态。
+  if (!options.keepSelection) {
+    state.editingId = null
+    state.selectedId = hit.parent.id
+  }
+  state.history.pop()
+  state.future.length = 0
+  touch()
+}
+
 export function insertNodeLineBreak(id = state.selectedId) {
   const hit = findNode(id)
   if (!hit) return
@@ -1008,7 +1162,7 @@ export function insertNodeLineBreak(id = state.selectedId) {
       : fallback
     list.push({ text: '', align, html: '' })
     writeParagraphs(hit.node, list)
-  })
+  }, id)
 }
 
 export function setNodeTextLive(id, text) {
@@ -1051,7 +1205,7 @@ export function updateNodeStyle(patch, id = state.selectedId) {
   if (!hit) return
   commit(() => {
     hit.node.style = { ...hit.node.style, ...patch }
-  })
+  }, id)
 }
 
 /** 只修改光标所在段落的对齐，其它段落保持不变。 */
@@ -1066,7 +1220,7 @@ export function setParagraphAlign(index, align, id = state.selectedId) {
   commit(() => {
     list[target] = { ...list[target], align: value }
     writeParagraphs(hit.node, list)
-  })
+  }, id)
 }
 
 // 兼容旧调用：lineIndex 现在表示段落下标。
@@ -1084,7 +1238,7 @@ export function setNodeAlignAll(align, id = state.selectedId) {
     ...item,
     align: value,
   }))
-  commit(() => writeParagraphs(hit.node, list))
+  commit(() => writeParagraphs(hit.node, list), id)
 }
 
 function subtractHighlightRanges(ranges, start, end) {
@@ -1127,7 +1281,7 @@ export function toggleHighlight(range = null, id = state.selectedId) {
   }
   commit(() => {
     node.style = { ...node.style, highlightRanges: next }
-  })
+  }, id)
   return next.length > 0
 }
 
@@ -1136,7 +1290,7 @@ export function setNodeImage(id, image) {
   if (!hit) return
   commit(() => {
     hit.node.image = image && image.src ? { src: image.src, w: image.w, h: image.h } : null
-  })
+  }, id)
 }
 
 export function updateNodeImageSize(id, width) {
@@ -1144,7 +1298,7 @@ export function updateNodeImageSize(id, width) {
   if (!hit?.node?.image) return
   commit(() => {
     hit.node.image.displayW = Math.max(24, Math.min(208, Math.round(Number(width) || 0)))
-  })
+  }, id)
 }
 
 export function removeNodeImage(id = state.selectedId) {
@@ -1153,7 +1307,7 @@ export function removeNodeImage(id = state.selectedId) {
   commit(() => {
     hit.node.image = null
     hit.node.rich = removeRichMedia(hit.node.rich || '', 'image')
-  })
+  }, id)
 }
 
 export function removeNodeTable(id = state.selectedId) {
@@ -1162,7 +1316,7 @@ export function removeNodeTable(id = state.selectedId) {
   commit(() => {
     hit.node.table = null
     hit.node.rich = removeRichMedia(hit.node.rich || '', 'table')
-  })
+  }, id)
 }
 
 export function insertTable(rows, cols, id = state.selectedId) {
@@ -1175,13 +1329,14 @@ export function insertTable(rows, cols, id = state.selectedId) {
       rows: rowCount,
       cols: colCount,
       cells: Array.from({ length: rowCount }, () => Array.from({ length: colCount }, () => '')),
+      cellHtml: Array.from({ length: rowCount }, () => Array.from({ length: colCount }, () => '')),
       colWidths: Array.from({ length: colCount }, () => 84),
       rowHeights: Array.from({ length: rowCount }, () => 30),
       aligns: Array.from({ length: rowCount }, () =>
         Array.from({ length: colCount }, () => 'center')
       ),
     }
-  })
+  }, id)
   return hit.node.table
 }
 
@@ -1190,7 +1345,16 @@ export function updateNodeTable(patch, id = state.selectedId) {
   if (!hit?.node?.table) return
   commit(() => {
     hit.node.table = { ...hit.node.table, ...patch }
-  })
+  }, id)
+}
+
+/** 表格尺寸拖拽中的实时写入：不产生历史记录，拖拽结束时再补一条。 */
+export function updateNodeTableLive(patch, id = state.selectedId) {
+  if (state.readOnly) return
+  const hit = findNode(id)
+  if (!hit?.node?.table || !patch) return
+  hit.node.table = { ...hit.node.table, ...patch }
+  touch()
 }
 
 export function resizeTable(rows, cols, id = state.selectedId) {
@@ -1206,6 +1370,11 @@ export function resizeTable(rows, cols, id = state.selectedId) {
       cells: Array.from({ length: rowCount }, (_, r) =>
         Array.from({ length: colCount }, (_, c) => String(table.cells?.[r]?.[c] ?? ''))
       ),
+      cellHtml: Array.from({ length: rowCount }, (_, r) =>
+        Array.from({ length: colCount }, (_, c) =>
+          typeof table.cellHtml?.[r]?.[c] === 'string' ? table.cellHtml[r][c] : ''
+        )
+      ),
       colWidths: Array.from({ length: colCount }, (_, c) => table.colWidths?.[c] || 84),
       rowHeights: Array.from({ length: rowCount }, (_, r) => table.rowHeights?.[r] || 30),
       aligns: Array.from({ length: rowCount }, (_, r) =>
@@ -1215,7 +1384,7 @@ export function resizeTable(rows, cols, id = state.selectedId) {
         })
       ),
     }
-  })
+  }, id)
 }
 
 export function setTableCellAlign(row, col, align, id = state.selectedId) {
@@ -1234,7 +1403,7 @@ export function setTableCellAlign(row, col, align, id = state.selectedId) {
     )
     aligns[r][c] = value
     hit.node.table = { ...table, aligns }
-  })
+  }, id)
 }
 
 export function setTableCell(row, col, text, id = state.selectedId) {
@@ -1246,7 +1415,8 @@ export function setTableCell(row, col, text, id = state.selectedId) {
   commit(() => {
     if (!table.cells[r]) table.cells[r] = []
     table.cells[r][c] = String(text ?? '')
-  })
+    if (Array.isArray(table.cellHtml?.[r])) table.cellHtml[r][c] = ''
+  }, id)
 }
 
 export function addRelation(fromId, toId) {
@@ -1263,8 +1433,18 @@ export function addRelation(fromId, toId) {
   const relation = { id: uid('rel'), from: fromId, to: toId }
   commit(() => {
     doc.relations.push(relation)
-  })
+  }, fromId)
   return relation.id
+}
+
+export function updateRelationStyle(id, patch) {
+  const relations = state.doc?.relations
+  if (!Array.isArray(relations) || !id || !patch) return
+  const relation = relations.find((item) => item.id === id)
+  if (!relation) return
+  commit(() => {
+    relation.style = { ...(relation.style || {}), ...patch }
+  }, relation.from)
 }
 
 export function removeRelation(id) {
@@ -1274,7 +1454,7 @@ export function removeRelation(id) {
   if (index < 0) return
   commit(() => {
     doc.relations.splice(index, 1)
-  })
+  }, doc.relations[index].from)
 }
 
 export function setNodeLink(id, link) {
@@ -1282,7 +1462,7 @@ export function setNodeLink(id, link) {
   if (!hit) return
   commit(() => {
     hit.node.link = String(link || '').trim()
-  })
+  }, id)
 }
 
 export function setReadOnly(value) {
@@ -1326,7 +1506,7 @@ export function indentNode(id) {
     siblings.splice(index, 1)
     previous.children.push(hit.node)
     previous.collapsed = false
-  })
+  }, id)
   return true
 }
 
@@ -1343,7 +1523,7 @@ export function outdentNode(id) {
   commit(() => {
     parent.children.splice(index, 1)
     grand.children.splice(parentIndex + 1, 0, hit.node)
-  })
+  }, id)
   return true
 }
 
@@ -1373,7 +1553,7 @@ export function pasteSubtree(targetId = state.selectedId) {
   commit(() => {
     target.children.push(copy)
     target.collapsed = false
-  })
+  }, copy.id)
   state.selectedId = copy.id
   state.editingId = null
   return true
@@ -1385,20 +1565,48 @@ export function hasClipboard() {
 
 /* ------------------------------ 撤销 / 重做 ------------------------------ */
 
+// 撤销/重做后定位并居中“这次改动所影响的节点”。
+function applyHistoryFocus(focusId) {
+  const target = focusId && findNode(focusId) ? focusId : state.selectedId
+  if (target && findNode(target)) state.selectedId = target
+  historyFocus.id = target || null
+  historyFocus.tick += 1
+}
+
 export function undo() {
+  // 编辑进行中的字符级撤销优先交给编辑器自己处理。
+  if (state.editingId) {
+    if (editorState.active && editorActions.undo?.()) return
+    // 编辑器已无可撤销内容时，先把当前编辑会话合并成一条全局记录，再走文件级撤销。
+    editorActions.commitEditing?.()
+  }
   if (!state.history.length) return
-  state.future.push(snapshot())
-  replaceDoc(JSON.parse(state.history.pop()))
+  const entry = state.history.pop()
+  const base = entry?.snapshot || entry
+  if (!base) return
+  const focusId = entry?.focusId || state.selectedId
+  state.future.push({ snapshot: snapshot(), focusId: focusId || null })
+  replaceDoc(JSON.parse(base))
   state.editingId = null
   ensureSelection()
+  applyHistoryFocus(focusId)
 }
 
 export function redo() {
+  if (state.editingId) {
+    if (editorState.active && editorActions.redo?.()) return
+    editorActions.commitEditing?.()
+  }
   if (!state.future.length) return
-  state.history.push(snapshot())
-  replaceDoc(JSON.parse(state.future.pop()))
+  const entry = state.future.pop()
+  const base = entry?.snapshot || entry
+  if (!base) return
+  const focusId = entry?.focusId || state.selectedId
+  state.history.push({ snapshot: snapshot(), focusId: focusId || null })
+  replaceDoc(JSON.parse(base))
   state.editingId = null
   ensureSelection()
+  applyHistoryFocus(focusId)
 }
 
 export function resetDocument() {

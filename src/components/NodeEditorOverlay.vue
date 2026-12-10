@@ -1,0 +1,850 @@
+<script setup>
+import { EditorContent, useEditor } from '@tiptap/vue-3'
+import StarterKit from '@tiptap/starter-kit'
+import Underline from '@tiptap/extension-underline'
+import TextStyle from '@tiptap/extension-text-style'
+import Color from '@tiptap/extension-color'
+import Highlight from '@tiptap/extension-highlight'
+import TextAlign from '@tiptap/extension-text-align'
+import { Table } from '@tiptap/extension-table'
+import { TableRow } from '@tiptap/extension-table-row'
+import { TableHeader } from '@tiptap/extension-table-header'
+import { TableCell } from '@tiptap/extension-table-cell'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { FontSize } from '../editor/FontSize'
+import { splitRichLines } from '../model/rich'
+import { editorActions, editorState, resetEditorState } from '../editor/bridge'
+import { t } from '../i18n'
+
+// 行高属于节点表格的持久化尺寸，额外挂在表格行上，保证进出编辑态尺寸一致。
+const NodeTableRow = TableRow.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      rowHeight: {
+        default: null,
+        parseHTML: (element) => {
+          const value = Number.parseFloat(element.style.height)
+          return Number.isFinite(value) ? value : null
+        },
+        renderHTML: (attributes) =>
+          attributes.rowHeight ? { style: `height:${attributes.rowHeight}px` } : {},
+      },
+    }
+  },
+})
+
+const emit = defineEmits(['update', 'measure', 'commit', 'cancel', 'blur', 'history'])
+
+const root = ref(null)
+let lastPayload = null
+let loading = false
+let composing = false
+let measureTimer = 0
+// 编辑浮层的缩放系数：表格列宽/行高、字号都以节点坐标系存储，读写时按视口缩放换算。
+let viewScale = 1
+// 用户手动拖拽过的行高（节点坐标系）；读取表格时优先用它们，避免测量误差把行高改回去。
+const rowHeightOverrides = new Map()
+// 每行底边上的行高拖拽句柄（相对编辑浮层定位）。
+const rowHandles = ref([])
+let rowDrag = null
+let rowDragFlushTimer = 0
+
+function clampNumber(value, min, max) {
+  return Math.min(max, Math.max(min, value))
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function escapeAttr(value) {
+  return escapeHtml(value).replace(/\n/g, ' ')
+}
+
+function normalizeAlign(value) {
+  return value === 'left' || value === 'right' ? value : 'center'
+}
+
+function applyBaseMarks(html, style = {}) {
+  if (!html || html === '<br>') return html
+  let output = html
+  if (style.color) output = `<span style="color:${escapeAttr(style.color)}">${output}</span>`
+  if (style.underline) output = `<u>${output}</u>`
+  if (style.italic) output = `<em>${output}</em>`
+  if (style.bold) output = `<strong>${output}</strong>`
+  return output
+}
+
+function applyHighlightRanges(html, start, length, ranges) {
+  if (!html || !length || !ranges?.length) return html
+  const relevant = ranges
+    .map(([a, b]) => [Math.max(start, a), Math.min(start + length, b)])
+    .filter(([a, b]) => b > a)
+  if (!relevant.length) return html
+  const holder = document.createElement('div')
+  holder.innerHTML = html
+  const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT)
+  const nodes = []
+  while (walker.nextNode()) nodes.push(walker.currentNode)
+  let cursor = start
+  for (const node of nodes) {
+    const text = node.nodeValue || ''
+    if (!text) continue
+    const nodeStart = cursor
+    cursor += text.length
+    if (!relevant.some(([a, b]) => b > nodeStart && a < cursor)) continue
+    const cuts = new Set([0, text.length])
+    for (const [a, b] of relevant) {
+      cuts.add(Math.max(0, a - nodeStart))
+      cuts.add(Math.min(text.length, b - nodeStart))
+    }
+    const points = [...cuts].sort((a, b) => a - b)
+    const fragment = document.createDocumentFragment()
+    for (let index = 0; index < points.length - 1; index += 1) {
+      const from = points[index]
+      const to = points[index + 1]
+      if (to <= from) continue
+      const value = text.slice(from, to)
+      const marked = relevant.some(([a, b]) => nodeStart + from >= a && nodeStart + to <= b)
+      if (marked) {
+        const mark = document.createElement('mark')
+        mark.textContent = value
+        fragment.appendChild(mark)
+      } else {
+        fragment.appendChild(document.createTextNode(value))
+      }
+    }
+    node.parentNode?.replaceChild(fragment, node)
+  }
+  return holder.innerHTML
+}
+
+function buildContent(paragraphs, highlightRanges, nodeStyle = {}, table = null, scale = 1) {
+  const list =
+    Array.isArray(paragraphs) && paragraphs.length
+      ? paragraphs
+      : [{ text: '', align: nodeStyle.align, html: '' }]
+  let offset = 0
+  const html = list
+    .map((paragraph, index) => {
+      if (index) offset += 1
+      const text = String(paragraph.text ?? '')
+      const start = offset
+      offset += text.length
+      const align = normalizeAlign(paragraph.align || nodeStyle.align)
+      let html = paragraph.html || escapeHtml(text)
+      html = applyHighlightRanges(html, start, text.length, highlightRanges)
+      html = applyBaseMarks(html, nodeStyle)
+      // 空段落必须保持为 <p></p>；写成 <br> 会被 ProseMirror 解析成 hardBreak，凭空多出一行。
+      if (!text && /^(?:<br\s*\/?>)*$/i.test(html)) html = ''
+      if (!html) html = ''
+      return `<p style="text-align:${align}">${html}</p>`
+    })
+    .join('')
+  return `${html}${buildTableHtml(table, scale)}`
+}
+
+function buildTableHtml(table, scale) {
+  if (!table || !table.rows || !table.cols) return ''
+  const factor = Number(scale) || 1
+  let rows = ''
+  for (let r = 0; r < table.rows; r += 1) {
+    let cells = ''
+    for (let c = 0; c < table.cols; c += 1) {
+      const align = normalizeAlign(table.aligns?.[r]?.[c])
+      const rich = table.cellHtml?.[r]?.[c] || ''
+      const text = String(table.cells?.[r]?.[c] ?? '')
+      const lines = rich ? splitRichLines(rich) : text.split('\n')
+      const source = lines.length ? lines : ['']
+      const paragraphs = source
+        .map((line) => `<p style="text-align:${align}">${line || ''}</p>`)
+        .join('')
+      cells += `<td colwidth="${Math.round((table.colWidths?.[c] || 84) * factor)}">${
+        paragraphs || '<p></p>'
+      }</td>`
+    }
+    const height = Math.round((table.rowHeights?.[r] || 30) * factor)
+    rows += `<tr style="height:${height}px">${cells}</tr>`
+  }
+  return `<table><tbody>${rows}</tbody></table>`
+}
+
+function readCellContent(cell) {
+  const lines = []
+  cell.forEach((block) => {
+    if (block.type.name !== 'paragraph') return
+    let line = { text: '', html: '' }
+    const flush = () => {
+      lines.push(line)
+      line = { text: '', html: '' }
+    }
+    block.forEach((child) => {
+      if (child.type.name === 'hardBreak') {
+        flush()
+        return
+      }
+      if (!child.isText) return
+      const text = child.text || ''
+      let html = escapeHtml(text)
+      let formatted = false
+      for (const mark of child.marks || []) {
+        const name = mark.type.name
+        if (name === 'bold') {
+          html = `<strong>${html}</strong>`
+          formatted = true
+        } else if (name === 'italic') {
+          html = `<em>${html}</em>`
+          formatted = true
+        } else if (name === 'underline') {
+          html = `<u>${html}</u>`
+          formatted = true
+        } else if (name === 'textStyle') {
+          const styles = []
+          if (mark.attrs?.color) styles.push(`color:${escapeAttr(mark.attrs.color)}`)
+          if (mark.attrs?.fontSize) styles.push(`font-size:${escapeAttr(mark.attrs.fontSize)}`)
+          if (styles.length) {
+            html = `<span style="${styles.join(';')}">${html}</span>`
+            formatted = true
+          }
+        } else if (name === 'highlight') {
+          html = `<mark>${html}</mark>`
+          formatted = true
+        }
+      }
+      line.text += text
+      line.html += formatted ? html : escapeHtml(text)
+      if (formatted) line.formatted = true
+    })
+    flush()
+  })
+  // 去掉末尾多余空行（ProseMirror 单元格末尾常带占位空段）。
+  while (lines.length > 1) {
+    const last = lines[lines.length - 1]
+    if (last.text || last.html) break
+    lines.pop()
+  }
+  if (!lines.length) lines.push({ text: '', html: '' })
+  return {
+    text: lines.map((line) => line.text).join('\n'),
+    html: lines.some((line) => line.formatted)
+      ? lines.map((line) => line.html).join('<br>')
+      : '',
+  }
+}
+
+function readTable(editor) {
+  if (!editor) return null
+  let tableNode = null
+  editor.state.doc.forEach((node) => {
+    if (!tableNode && node.type.name === 'table') tableNode = node
+  })
+  if (!tableNode) return null
+  const rows = tableNode.childCount
+  let cols = 0
+  tableNode.firstChild?.forEach((cell) => {
+    cols += Number(cell.attrs?.colspan) || 1
+  })
+  if (!rows || !cols) return null
+  const cells = []
+  const cellHtml = []
+  const aligns = []
+  tableNode.forEach((row) => {
+    const rowCells = []
+    const rowHtml = []
+    const rowAligns = []
+    row.forEach((cell) => {
+      const content = readCellContent(cell)
+      const align = normalizeAlign(cell.firstChild?.attrs?.textAlign)
+      const repeat = Math.max(1, Number(cell.attrs?.colspan) || 1)
+      for (let index = 0; index < repeat; index += 1) {
+        rowCells.push(content.text)
+        rowHtml.push(content.html)
+        rowAligns.push(align)
+      }
+    })
+    while (rowCells.length < cols) {
+      rowCells.push('')
+      rowHtml.push('')
+      rowAligns.push('center')
+    }
+    cells.push(rowCells.slice(0, cols))
+    cellHtml.push(rowHtml.slice(0, cols))
+    aligns.push(rowAligns.slice(0, cols))
+  })
+  while (cells.length < rows) {
+    cells.push(Array.from({ length: cols }, () => ''))
+    cellHtml.push(Array.from({ length: cols }, () => ''))
+    aligns.push(Array.from({ length: cols }, () => 'center'))
+  }
+  const dom = editor.view.dom
+  const colWidths = []
+  const firstCells = dom.querySelectorAll('table tr:first-child > td, table tr:first-child > th')
+  firstCells.forEach((cell, index) => {
+    if (index >= cols) return
+    colWidths[index] = Math.round(cell.getBoundingClientRect().width / viewScale) || 84
+  })
+  const rowHeights = []
+  const rowDoms = dom.querySelectorAll('table tr')
+  rowDoms.forEach((row, index) => {
+    if (index >= rows) return
+    rowHeights[index] = Math.round(row.getBoundingClientRect().height / viewScale) || 30
+  })
+  // 手动拖拽过的行高以拖拽结果为准，保证保存的数据与用户操作一致。
+  for (const [index, value] of rowHeightOverrides) {
+    if (index < rows) rowHeights[index] = value
+  }
+  for (let index = 0; index < cols; index += 1) {
+    if (!colWidths[index]) colWidths[index] = 84
+  }
+  for (let index = 0; index < rows; index += 1) {
+    if (!rowHeights[index]) rowHeights[index] = 30
+  }
+  return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns }
+}
+
+function readPayload(editor) {
+  if (!editor) return { paragraphs: [], highlightRanges: [] }
+  const blocks = []
+  editor.state.doc.forEach((paragraph) => {
+    if (paragraph.type.name !== 'paragraph') return
+    const align = normalizeAlign(paragraph.attrs?.textAlign)
+    const lines = [{ text: '', html: '', formatted: false, highlights: [] }]
+    paragraph.forEach((child) => {
+      if (child.type.name === 'hardBreak') {
+        lines.push({ text: '', html: '', formatted: false, highlights: [] })
+        return
+      }
+      if (!child.isText) return
+      const line = lines[lines.length - 1]
+      const text = child.text || ''
+      const localStart = line.text.length
+      line.text += text
+      let html = escapeHtml(text)
+      let formatted = false
+      let highlighted = false
+      for (const mark of child.marks || []) {
+        const name = mark.type.name
+        if (name === 'bold') {
+          html = `<strong>${html}</strong>`
+          formatted = true
+        } else if (name === 'italic') {
+          html = `<em>${html}</em>`
+          formatted = true
+        } else if (name === 'underline') {
+          html = `<u>${html}</u>`
+          formatted = true
+        } else if (name === 'textStyle') {
+          const styles = []
+          if (mark.attrs?.color) styles.push(`color:${escapeAttr(mark.attrs.color)}`)
+          if (mark.attrs?.fontSize) styles.push(`font-size:${escapeAttr(mark.attrs.fontSize)}`)
+          if (styles.length) {
+            html = `<span style="${styles.join(';')}">${html}</span>`
+            formatted = true
+          }
+        } else if (name === 'highlight') {
+          highlighted = true
+        }
+      }
+      line.html += html
+      line.formatted = line.formatted || formatted
+      if (highlighted) line.highlights.push([localStart, localStart + text.length])
+    })
+    for (const line of lines) {
+      blocks.push({
+        text: line.text,
+        html: line.formatted ? line.html : '',
+        align,
+        highlights: line.highlights,
+      })
+    }
+  })
+  if (!blocks.length) blocks.push({ text: '', html: '', align: 'center', highlights: [] })
+
+  const ranges = []
+  let globalOffset = 0
+  blocks.forEach((block, index) => {
+    if (index) globalOffset += 1
+    for (const [start, end] of block.highlights) {
+      if (end > start) ranges.push([globalOffset + start, globalOffset + end])
+    }
+    globalOffset += block.text.length
+  })
+  return {
+    paragraphs: blocks.map(({ text, html, align }) => ({ text, html, align })),
+    highlightRanges: ranges,
+    table: readTable(editor),
+  }
+}
+
+let payloadSource = null
+
+function updateFormatState() {
+  const editor = payloadSource
+  if (!editor) return
+  const selection = editor.state.selection
+  const paragraph = selection.$from?.parent
+  editorState.bold = editor.isActive('bold')
+  editorState.italic = editor.isActive('italic')
+  editorState.underline = editor.isActive('underline')
+  const textStyle = editor.getAttributes('textStyle') || {}
+  editorState.color = textStyle.color || ''
+  editorState.fontSize = textStyle.fontSize || ''
+  editorState.align = normalizeAlign(paragraph?.attrs?.textAlign)
+  editorState.highlight = editor.isActive('highlight')
+  editorState.canUndo = editor.can().undo()
+  editorState.canRedo = editor.can().redo()
+}
+
+// 光标在表格内时显示的表格操作条。
+const tableMenu = ref({ visible: false, left: 0, top: 0 })
+
+function updateTableMenu() {
+  const editor = instance.value
+  const rootEl = root.value
+  if (!editor || !rootEl || loading) {
+    if (tableMenu.value.visible) tableMenu.value = { ...tableMenu.value, visible: false }
+    return
+  }
+  const table = editor.isActive('table') ? editor.view.dom.querySelector('table') : null
+  if (!table) {
+    if (tableMenu.value.visible) tableMenu.value = { ...tableMenu.value, visible: false }
+    return
+  }
+  const tableRect = table.getBoundingClientRect()
+  const rootRect = rootEl.getBoundingClientRect()
+  const width = 250
+  const left = Math.max(
+    0,
+    Math.min(rootRect.width - width, tableRect.left - rootRect.left)
+  )
+  const top = Math.max(0, tableRect.top - rootRect.top - 32)
+  tableMenu.value = { visible: true, left, top }
+}
+
+function runTableCommand(command) {
+  const editor = instance.value
+  if (!editor || !editor.can()[command]) return
+  // 增删行列会打乱行下标，之前手动改过的行高不再对应当前行。
+  rowHeightOverrides.clear()
+  editor.chain().focus()[command]().run()
+  flushPayload()
+  nextTick(() => {
+    updateTableMenu()
+    updateRowHandles()
+  })
+}
+
+function measureNow(user) {
+  clearTimeout(measureTimer)
+  measureTimer = 0
+  const element = root.value
+  if (!element) {
+    emit('measure', { w: 0, h: 0, user })
+    return
+  }
+  const content = element.querySelector('.ProseMirror') || element
+  updateRowHandles()
+  emit('measure', {
+    w: Math.max(content.offsetWidth, content.scrollWidth),
+    h: Math.max(content.offsetHeight, content.scrollHeight),
+    user,
+  })
+}
+
+// 输入过程中节流测量，避免每个字符都触发整图重排；输入结束后再落定。
+function scheduleMeasure(user = true) {
+  if (measureTimer) clearTimeout(measureTimer)
+  measureTimer = setTimeout(() => measureNow(user), user ? 16 : 0)
+}
+
+function tableRowElements() {
+  const rootEl = root.value
+  if (!rootEl) return []
+  return [...rootEl.querySelectorAll('.ProseMirror table tr')]
+}
+
+/** 把行高拖拽句柄贴到每一行底边上；行数变化或滚动/缩放后都要重算。 */
+function updateRowHandles() {
+  const rootEl = root.value
+  const rows = rootEl ? tableRowElements() : []
+  if (!rootEl || !rows.length) {
+    if (rowHandles.value.length) rowHandles.value = []
+    return
+  }
+  const rootRect = rootEl.getBoundingClientRect()
+  rowHandles.value = rows.map((row, index) => {
+    const rect = row.getBoundingClientRect()
+    return {
+      index,
+      left: Math.round(rect.left - rootRect.left),
+      top: Math.round(rect.bottom - rootRect.top) - 4,
+      width: Math.round(rect.width),
+    }
+  })
+}
+
+function currentRowHeights() {
+  const heights = []
+  tableRowElements().forEach((row, index) => {
+    const override = rowHeightOverrides.get(index)
+    if (override) {
+      heights[index] = override
+      return
+    }
+    const explicit = Number.parseFloat(row.style.height)
+    const value = Number.isFinite(explicit) ? explicit : row.getBoundingClientRect().height
+    heights[index] = Math.round(value / (viewScale || 1)) || 30
+  })
+  return heights
+}
+
+function startRowResize(event, index) {
+  if (loading || rowDrag) return
+  const row = tableRowElements()[index]
+  if (!row) return
+  event.preventDefault()
+  event.stopPropagation()
+  rowDrag = { index, startY: event.clientY, heights: currentRowHeights() }
+  window.addEventListener('pointermove', onRowResizeMove)
+  window.addEventListener('pointerup', onRowResizeEnd)
+  window.addEventListener('pointercancel', onRowResizeEnd)
+}
+
+function onRowResizeMove(event) {
+  const drag = rowDrag
+  if (!drag) return
+  const row = tableRowElements()[drag.index]
+  if (!row) return
+  const scale = viewScale || 1
+  const delta = (event.clientY - drag.startY) / scale
+  const next = clampNumber(Math.round((drag.heights[drag.index] || 30) + delta), 24, 160)
+  row.style.height = `${Math.round(next * scale)}px`
+  rowHeightOverrides.set(drag.index, next)
+  updateRowHandles()
+  // 拖动中节流写回节点数据：卡片随行高一起变化，但整段拖拽只产生一条全局记录。
+  if (rowDragFlushTimer) return
+  rowDragFlushTimer = setTimeout(() => {
+    rowDragFlushTimer = 0
+    flushPayload()
+  }, 16)
+}
+
+function onRowResizeEnd() {
+  if (!rowDrag) return
+  rowDrag = null
+  window.removeEventListener('pointermove', onRowResizeMove)
+  window.removeEventListener('pointerup', onRowResizeEnd)
+  window.removeEventListener('pointercancel', onRowResizeEnd)
+  clearTimeout(rowDragFlushTimer)
+  rowDragFlushTimer = 0
+  flushPayload()
+  measureNow(true)
+  updateRowHandles()
+}
+
+function flushPayload() {
+  const editor = instance.value
+  if (!editor || loading) return
+  lastPayload = readPayload(editor)
+  emit('update', lastPayload)
+  updateFormatState()
+  updateRowHandles()
+  scheduleMeasure(true)
+}
+
+function applyParagraphFormat(editor, apply) {
+  const selection = editor.state.selection
+  if (!selection.empty) {
+    apply(editor.chain().focus()).run()
+    return
+  }
+  // 未选中文字时，颜色 / 荧光 / 字号作用于光标所在整段。
+  const start = selection.$from.start()
+  const end = selection.$from.end()
+  const caret = selection.from
+  apply(editor.chain().focus().setTextSelection({ from: start, to: end }))
+    .setTextSelection(caret)
+    .run()
+}
+
+function setFormat(type, value) {
+  const editor = instance.value
+  if (!editor) return
+  if (type === 'bold') editor.chain().focus().toggleBold().run()
+  else if (type === 'italic') editor.chain().focus().toggleItalic().run()
+  else if (type === 'underline') editor.chain().focus().toggleUnderline().run()
+  else if (type === 'color') {
+    const color = value || ''
+    if (color) applyParagraphFormat(editor, (chain) => chain.setColor(color))
+    else applyParagraphFormat(editor, (chain) => chain.unsetColor())
+  } else if (type === 'align') {
+    editor.chain().focus().setTextAlign(value).run()
+    editorState.align = normalizeAlign(value)
+  } else if (type === 'size') {
+    applyParagraphFormat(editor, (chain) => chain.setFontSize(`${value}px`))
+  } else if (type === 'highlight') {
+    applyParagraphFormat(editor, (chain) => chain.toggleHighlight())
+  }
+  flushPayload()
+}
+
+function insertLineBreak() {
+  const editor = instance.value
+  if (!editor) return
+  editor.chain().focus().setHardBreak().run()
+  flushPayload()
+  measureNow(true)
+}
+
+const instance = useEditor({
+  content: '<p></p>',
+  extensions: [
+    StarterKit.configure({
+      history: { depth: 200 },
+      heading: false,
+      blockquote: false,
+      bulletList: false,
+      orderedList: false,
+      listItem: false,
+      codeBlock: false,
+      horizontalRule: false,
+      dropcursor: false,
+      gapcursor: false,
+    }),
+    Underline,
+    TextStyle,
+    FontSize,
+    Color,
+    Highlight.configure({ multicolor: false }),
+    TextAlign.configure({ types: ['paragraph'], defaultAlignment: 'center' }),
+    Table.configure({ resizable: true, cellMinWidth: 36, lastColumnResizable: true }),
+    NodeTableRow,
+    TableHeader,
+    TableCell,
+  ],
+  editorProps: {
+    attributes: { class: 'node-editor-prosemirror', spellcheck: 'false' },
+    handleDOMEvents: {
+      compositionstart() {
+        composing = true
+        return false
+      },
+      compositionend() {
+        composing = false
+        setTimeout(() => {
+          flushPayload()
+          measureNow(true)
+        }, 0)
+        return false
+      },
+    },
+    handleKeyDown(view, event) {
+      if (event.isComposing || event.keyCode === 229) return false
+      const mod = event.metaKey || event.ctrlKey
+      if (mod && event.key.toLowerCase() === 'z') {
+        event.preventDefault()
+        const editor = instance.value
+        const ok = event.shiftKey ? editor?.commands.redo() : editor?.commands.undo()
+        if (ok) {
+          emit('history')
+          flushPayload()
+        }
+        return true
+      }
+      if (mod && event.key.toLowerCase() === 'y') {
+        event.preventDefault()
+        if (instance.value?.commands.redo()) {
+          emit('history')
+          flushPayload()
+        }
+        return true
+      }
+      if (event.key === 'Enter' && !event.shiftKey) {
+        // 表格单元格内回车用于换行/新段落，不结束节点编辑。
+        if (instance.value?.isActive('table')) return false
+        event.preventDefault()
+        emit('commit')
+        return true
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        emit('cancel')
+        return true
+      }
+      return false
+    },
+  },
+  onUpdate({ editor }) {
+    payloadSource = editor
+    // 中文组合输入期间不同步、不重排，等上屏后一次性同步。
+    if (loading || composing) return
+    flushPayload()
+    updateTableMenu()
+  },
+  onSelectionUpdate({ editor }) {
+    payloadSource = editor
+    updateFormatState()
+    updateTableMenu()
+  },
+  onTransaction({ editor }) {
+    payloadSource = editor
+    updateFormatState()
+    updateTableMenu()
+  },
+  onBlur() {
+    if (loading) return
+    // 失焦提交前先同步一次最新内容，避免切换节点/退出编辑时漏掉最后一次输入。
+    flushPayload()
+    emit('blur')
+  },
+})
+
+function clearHistory(editor) {
+  // 单实例跨节点复用；切换节点前清空编辑器历史，避免撤销窜到上一个节点。
+  let guard = 0
+  while (guard < 200 && editor.can().undo()) {
+    editor.commands.undo()
+    guard += 1
+  }
+}
+
+function load(options = {}) {
+  const editor = instance.value
+  if (!editor) return
+  const {
+    paragraphs = [],
+    highlightRanges = [],
+    nodeStyle = {},
+    table = null,
+    scale = 1,
+    focusAtStart = false,
+  } = options
+  loading = true
+  composing = false
+  viewScale = Number(scale) || 1
+  rowHeightOverrides.clear()
+  rowDrag = null
+  rowHandles.value = []
+  clearHistory(editor)
+  editor.commands.setContent(
+    buildContent(paragraphs, highlightRanges, nodeStyle, table, viewScale),
+    false
+  )
+  payloadSource = editor
+  lastPayload = readPayload(editor)
+  editorState.active = true
+  updateFormatState()
+  nextTick(() => {
+    loading = false
+    editor.commands.focus(focusAtStart ? 'start' : 'end')
+    measureNow(false)
+    updateTableMenu()
+    updateRowHandles()
+  })
+}
+
+function unload() {
+  loading = false
+  composing = false
+  rowDrag = null
+  clearTimeout(rowDragFlushTimer)
+  rowDragFlushTimer = 0
+  rowHandles.value = []
+  tableMenu.value = { ...tableMenu.value, visible: false }
+  editorState.active = false
+  instance.value?.commands.blur()
+}
+
+function focus() {
+  instance.value?.commands.focus('end')
+}
+
+function getPayload() {
+  return lastPayload || readPayload(instance.value)
+}
+
+function isEmpty() {
+  const payload = getPayload()
+  return (
+    !payload.table &&
+    payload.paragraphs.every((item) => !String(item.text || '').trim())
+  )
+}
+
+function undo() {
+  const editor = instance.value
+  if (!editorState.active || !editor?.can().undo()) return false
+  editor.commands.undo()
+  emit('history')
+  flushPayload()
+  return true
+}
+
+function redo() {
+  const editor = instance.value
+  if (!editorState.active || !editor?.can().redo()) return false
+  editor.commands.redo()
+  emit('history')
+  flushPayload()
+  return true
+}
+
+onMounted(() => {
+  editorActions.setFormat = setFormat
+  editorActions.toggleHighlight = () => setFormat('highlight')
+  editorActions.lineBreak = insertLineBreak
+  editorActions.undo = undo
+  editorActions.redo = redo
+  editorActions.focus = focus
+})
+
+onBeforeUnmount(() => {
+  clearTimeout(measureTimer)
+  clearTimeout(rowDragFlushTimer)
+  window.removeEventListener('pointermove', onRowResizeMove)
+  window.removeEventListener('pointerup', onRowResizeEnd)
+  window.removeEventListener('pointercancel', onRowResizeEnd)
+  resetEditorState()
+})
+
+defineExpose({ load, unload, focus, measure: () => measureNow(true), setFormat, getPayload, isEmpty, undo, redo })
+
+defineOptions({ name: 'NodeEditorOverlay' })
+</script>
+
+<template>
+  <div ref="root" class="node-editor-tiptap">
+    <EditorContent v-if="instance" :editor="instance" />
+    <!-- 每行底边一个行高拖拽句柄：拖动即可单独调整这一行的高度。 -->
+    <div
+      v-for="handle in rowHandles"
+      :key="`row-handle-${handle.index}`"
+      class="node-row-handle"
+      :style="{ left: `${handle.left}px`, top: `${handle.top}px`, width: `${handle.width}px` }"
+      :aria-label="t('调整行高')"
+      @pointerdown.prevent.stop="startRowResize($event, handle.index)"
+    ></div>
+    <div
+      v-if="tableMenu.visible"
+      class="node-table-tools"
+      :style="{ left: `${tableMenu.left}px`, top: `${tableMenu.top}px` }"
+      role="toolbar"
+      :aria-label="t('表格操作')"
+      @pointerdown.prevent.stop
+    >
+      <button type="button" :title="t('上方插入行')" :aria-label="t('上方插入行')" @click="runTableCommand('addRowBefore')">行↑</button>
+      <button type="button" :title="t('下方插入行')" :aria-label="t('下方插入行')" @click="runTableCommand('addRowAfter')">行↓</button>
+      <button type="button" :title="t('左侧插入列')" :aria-label="t('左侧插入列')" @click="runTableCommand('addColumnBefore')">列←</button>
+      <button type="button" :title="t('右侧插入列')" :aria-label="t('右侧插入列')" @click="runTableCommand('addColumnAfter')">列→</button>
+      <button type="button" :title="t('删除行')" :aria-label="t('删除行')" @click="runTableCommand('deleteRow')">删行</button>
+      <button type="button" :title="t('删除列')" :aria-label="t('删除列')" @click="runTableCommand('deleteColumn')">删列</button>
+      <button type="button" class="danger" :title="t('删除表格')" :aria-label="t('删除表格')" @click="runTableCommand('deleteTable')">删表</button>
+    </div>
+  </div>
+</template>

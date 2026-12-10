@@ -5,6 +5,7 @@ import { t } from '../i18n'
 const props = defineProps({
   node: { type: Object, required: true },
   align: { type: String, default: '' },
+  format: { type: Object, default: null },
   hideAlign: { type: Boolean, default: false },
   hideBg: { type: Boolean, default: false },
 })
@@ -51,8 +52,30 @@ const aligns = computed(() => [
   { value: 'right', label: t('右对齐') },
 ])
 
-const size = computed(() => Math.round(props.node.fontSize))
+const size = computed(() => {
+  const selectedSize = parseFloat(props.format?.fontSize || '')
+  if (Number.isFinite(selectedSize) && selectedSize > 0) return Math.round(selectedSize)
+  return Math.round(props.node.fontSize)
+})
 const activeAlign = computed(() => props.align || props.node.align)
+// 编辑中直接读取 ProseMirror 的光标状态；非编辑态回退到节点样式。
+const activeBold = computed(() => (props.format ? props.format.bold : props.node.bold))
+const activeItalic = computed(() => (props.format ? props.format.italic : props.node.italic))
+const activeUnderline = computed(() =>
+  props.format ? props.format.underline : props.node.underline
+)
+const activeTextColor = computed(() => (props.format ? props.format.color : props.node.textColor))
+
+function normalizeColor(value) {
+  if (!value) return ''
+  const probe = document.createElement('span')
+  probe.style.color = value
+  return probe.style.color || value
+}
+
+function isColorActive(color) {
+  return normalizeColor(activeTextColor.value) === normalizeColor(color)
+}
 
 function apply(type, value) {
   emit('apply', { type, value })
@@ -111,7 +134,7 @@ onBeforeUnmount(() => {
     <slot name="leading"></slot>
     <button
       class="fmt-btn strong"
-      :class="{ active: node.bold }"
+      :class="{ active: activeBold }"
       :title="t('加粗')"
       :aria-label="t('加粗')"
       @mousedown.prevent
@@ -121,7 +144,7 @@ onBeforeUnmount(() => {
     </button>
     <button
       class="fmt-btn italic"
-      :class="{ active: node.italic }"
+      :class="{ active: activeItalic }"
       :title="t('斜体')"
       :aria-label="t('斜体')"
       @mousedown.prevent
@@ -131,7 +154,7 @@ onBeforeUnmount(() => {
     </button>
     <button
       class="fmt-btn underline"
-      :class="{ active: node.underline }"
+      :class="{ active: activeUnderline }"
       :title="t('下划线')"
       :aria-label="t('下划线')"
       @mousedown.prevent
@@ -177,7 +200,7 @@ onBeforeUnmount(() => {
         v-for="color in TEXT_COLORS"
         :key="color"
         class="swatch"
-        :class="{ active: node.textColor === color }"
+        :class="{ active: isColorActive(color) }"
         :style="{ background: color }"
         :title="t('文字颜色 {color}', { color })"
         :aria-label="t('文字颜色 {color}', { color })"
@@ -214,10 +237,11 @@ onBeforeUnmount(() => {
           v-for="color in MORE_COLORS"
           :key="color"
           class="color-dot"
-          :class="{ active: node.textColor === color }"
+          :class="{ active: isColorActive(color) }"
           :style="{ background: color }"
           :title="color"
           :aria-label="t('文字颜色 {color}', { color })"
+          @mousedown.prevent
           @click="pickColor(color)"
         ></button>
       </div>
