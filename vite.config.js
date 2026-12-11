@@ -55,9 +55,8 @@ export default defineConfig({
       },
     }),
   ],
-  // 版本号唯一来源：构建时注入 package.json 的 version（CI 会先用 APP_VERSION 改写它）。
+  // 版本号唯一来源：package.json 的 version（前端直接导入，构建与开发服读取同一份值）。
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version),
     // 更新清单地址：CI 注入 Pages 上的绝对地址；本地/相对部署默认读同目录 version.json。
     __UPDATE_URL__: JSON.stringify(process.env.VITE_UPDATE_URL || './version.json'),
   },

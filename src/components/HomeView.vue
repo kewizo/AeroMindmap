@@ -1639,10 +1639,6 @@ defineExpose({ handleBack })
             </div>
           </div>
         </div>
-
-        <div class="settings-group about-notes">
-          <p>{{ t('已核查：导出文件只写入应用私有缓存目录用于系统分享，不会写入相册或公共下载目录；临时文件可在「存储管理」中清理。') }}</p>
-        </div>
       </div>
     </div>
   </div>

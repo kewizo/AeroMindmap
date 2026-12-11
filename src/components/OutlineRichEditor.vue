@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { splitRichMedia } from '../model/rich'
+import { splitRichLines, splitRichMedia } from '../model/rich'
 import {
   cellSelection,
   findNode,
@@ -21,7 +21,7 @@ const props = defineProps({
   depth: { type: Number, default: 0 },
   readonly: { type: Boolean, default: false },
 })
-const emit = defineEmits(['focus', 'enter', 'tab', 'remove-empty'])
+const emit = defineEmits(['focus', 'enter', 'tab', 'remove-empty', 'reflow'])
 
 const INLINE_MEDIA_SELECTOR = '[data-inline-media]'
 const CELL_LINE = 14
@@ -43,16 +43,23 @@ let composing = false
 
 const editorStyle = computed(() => {
   const style = props.node.style || {}
-  const size = Number(style.fontSize) || (props.depth === 0 ? 17 : 14)
+  const size = Math.min(
+    36,
+    Math.max(10, Number(style.fontSize) || (props.depth === 0 ? 17 : 14))
+  )
   const bold = typeof style.bold === 'boolean' ? style.bold : props.depth <= 1
+  const lineSpacing = Math.min(2.6, Math.max(1, Number(style.lineSpacing) || 1.42))
   return {
     fontSize: `${size}px`,
     fontWeight: bold ? 700 : 500,
     fontStyle: style.italic ? 'italic' : 'normal',
     textDecoration: style.underline ? 'underline' : 'none',
     color: style.color || '',
-    // 具体行对齐由每个 .outline-line 的 text-align 控制，缺省仍为左对齐。
-    textAlign: 'left',
+    letterSpacing: `${Math.min(8, Math.max(-2, Number(style.letterSpacing) || 0))}px`,
+    // 与导图一致，行高按节点字号固定为像素，行内字号变化不会撑开整行。
+    lineHeight: `${Math.round(size * lineSpacing)}px`,
+    // 具体行对齐由每个 .outline-line 的 text-align 控制，缺省回退到节点对齐。
+    textAlign: lineAlignAt(props.node, 0),
   }
 })
 
@@ -118,8 +125,15 @@ function inlineTableHtml(node, avail) {
   for (let r = 0; r < table.rows; r += 1) {
     let cells = ''
     for (let c = 0; c < table.cols; c += 1) {
-      const text = escapeHtml(String(table.cells?.[r]?.[c] ?? ''))
-      cells += `<td data-inline-cell="1" data-node-id="${escapeHtml(node.id)}" data-row="${r}" data-col="${c}" style="width:${widths[c]}px;height:${heights[r]}px;font-size:${fontSize}px;text-align:${cellAlignOf(table, r, c)}">${text}</td>`
+      const text = String(table.cells?.[r]?.[c] ?? '')
+      const rich = String(table.cellHtml?.[r]?.[c] ?? '')
+      // 表格单元格与导图一致：优先按富文本行渲染，保证加粗/字号等格式正确显示。
+      const content = rich
+        ? splitRichLines(rich)
+            .map((line) => `<div>${line || '<br>'}</div>`)
+            .join('')
+        : escapeHtml(text)
+      cells += `<td data-inline-cell="1" data-node-id="${escapeHtml(node.id)}" data-row="${r}" data-col="${c}" style="width:${widths[c]}px;height:${heights[r]}px;font-size:${fontSize}px;text-align:${cellAlignOf(table, r, c)}">${content}</td>`
     }
     rows += `<tr>${cells}</tr>`
   }
@@ -138,7 +152,11 @@ function inlineTableHtml(node, avail) {
 }
 
 function lineAlignAt(node, index) {
-  // 大纲统一左对齐，不读取导图的逐行对齐，避免大纲操作影响导图排版。
+  // 与导图的对齐数据同步，但大纲默认左对齐：只有用户显式设置过 center/right 才沿用。
+  const paragraph = node?.paragraphs?.[index]
+  if (paragraph?.alignExplicit === true) {
+    return paragraph.align === 'center' || paragraph.align === 'right' ? paragraph.align : 'left'
+  }
   return 'left'
 }
 
@@ -312,7 +330,11 @@ function onBlur() {
     setNodeTextLive(model.id, '未命名主题')
   }
   nextTick(() => {
-    if (!cell.value && document.activeElement !== editorRef.value) refresh(true)
+    if (!cell.value && document.activeElement !== editorRef.value) {
+      refresh(true)
+      // 提交后让外层重新测量一次行高/媒体尺寸，避免同一字号显示大小不一致。
+      emit('reflow')
+    }
   })
 }
 
@@ -329,6 +351,100 @@ function onCompositionEnd() {
   composing = false
   if (!props.readonly) syncRich()
 }
+
+// 大纲编辑器内的有效选区；格式栏按钮用 mousedown.prevent 保住了焦点，选区通常仍在。
+function inlineSelection() {
+  const el = editorRef.value
+  if (!el) return null
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount) return null
+  const range = selection.getRangeAt(0)
+  if (!el.contains(range.commonAncestorContainer)) return null
+  return { el, selection }
+}
+
+// 记录最近一次本行内的选区；移动端点击格式栏偶尔会丢焦点，用它恢复。
+let lastRange = null
+
+function saveRange() {
+  if (document.activeElement !== editorRef.value) return
+  const found = inlineSelection()
+  if (found) lastRange = found.selection.getRangeAt(0).cloneRange()
+}
+
+function restoreRange(el) {
+  if (!lastRange || !el?.contains(lastRange.commonAncestorContainer)) return false
+  const selection = window.getSelection()
+  if (!selection) return false
+  selection.removeAllRanges()
+  selection.addRange(lastRange)
+  return true
+}
+
+// 把 execCommand 生成的字号标签替换成带 px 的 span，sanitizeRich 才会保留字号。
+function replaceFontSizeTags(size) {
+  const el = editorRef.value
+  if (!el) return
+  el.querySelectorAll('font[size]').forEach((font) => {
+    const span = document.createElement('span')
+    span.style.fontSize = `${size}px`
+    while (font.firstChild) span.appendChild(font.firstChild)
+    font.replaceWith(span)
+  })
+}
+
+/**
+ * 大纲行内格式：与导图节点的编辑期行为保持一致。
+ * bold/italic/underline/color 作用于当前选区，size 仅在存在选区时生效。
+ */
+function applyInlineFormat(type, value) {
+  if (props.readonly) return false
+  let found = inlineSelection()
+  if (!found && editorRef.value && restoreRange(editorRef.value)) found = inlineSelection()
+  if (!found) return false
+  const { selection } = found
+  if (type === 'size') {
+    if (selection.isCollapsed) return false
+    // 用 font 标签临时承载选区，再换成带 px 的 span（富文本白名单只保留 px 字号）。
+    document.execCommand('styleWithCSS', false, false)
+    document.execCommand('fontSize', false, '7')
+    replaceFontSizeTags(value)
+    syncRich()
+    return true
+  }
+  if (type === 'color') {
+    if (selection.isCollapsed) return false
+    document.execCommand('styleWithCSS', false, true)
+    document.execCommand('foreColor', false, value)
+    syncRich()
+    return true
+  }
+  if (type === 'bold' || type === 'italic' || type === 'underline') {
+    // 无选区时交给外层切换整节点样式，与导图编辑器的整节点行为一致。
+    if (selection.isCollapsed) return false
+    document.execCommand(type, false)
+    syncRich()
+    return true
+  }
+  return false
+}
+
+// 行内撤销/重做沿用浏览器原生历史，保证光标不跳行；结果再同步回节点富文本。
+function runHistory(command) {
+  if (props.readonly || composing) return
+  document.execCommand(command)
+  syncRich()
+  nextTick(() => emit('reflow'))
+}
+
+// 提交或行数变化后按最新宽度重新排版；不在用户输入时重建 DOM，避免光标跳动。
+function remeasure() {
+  if (composing) return
+  if (document.activeElement === editorRef.value) return
+  refresh(true)
+}
+
+defineExpose({ applyInlineFormat, remeasure })
 
 function editorPlainText(el) {
   if (!el) return ''
@@ -433,6 +549,26 @@ function removeAllMedia() {
 function onKeyDown(event) {
   if (props.readonly) return
   if (event.isComposing || event.keyCode === 229) return
+  const mod = event.metaKey || event.ctrlKey
+  if (mod && !event.altKey) {
+    const key = event.key.toLowerCase()
+    // 与导图编辑器一致的行内格式快捷键。
+    if (key === 'b' || key === 'i' || key === 'u') {
+      event.preventDefault()
+      applyInlineFormat(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline')
+      return
+    }
+    if (key === 'z') {
+      event.preventDefault()
+      runHistory(event.shiftKey ? 'redo' : 'undo')
+      return
+    }
+    if (key === 'y') {
+      event.preventDefault()
+      runHistory('redo')
+      return
+    }
+  }
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     emit('enter')
@@ -555,6 +691,7 @@ function commitCell() {
     if (dragging) return
     refreshAfterDrag = false
     refresh(true)
+    emit('reflow')
   })
 }
 
@@ -708,6 +845,7 @@ function onTableDragEnd() {
     if (!cell.value) syncRich()
     refreshAfterDrag = false
     if (!cell.value) refresh(true)
+    emit('reflow')
   })
 }
 
@@ -722,7 +860,18 @@ function applyLineAlignDom() {
   })
 }
 
-// 大纲固定左对齐，不再监听导图的段落对齐。
+// 段落对齐只改属性不改 text/rich，单独监听后直接更新 DOM 的 text-align。
+// 一并比较“是否显式设置”，否则默认居中段落首次手动设为居中时不会刷新。
+const alignSignature = computed(() =>
+  (props.node.paragraphs || [])
+    .map((item) => `${item.align || ''}:${item.alignExplicit === true ? 1 : 0}`)
+    .join('|')
+)
+
+watch(alignSignature, () => {
+  if (composing) return
+  applyLineAlignDom()
+})
 
 watch(structureKey, () => {
   if (dragging) return
@@ -743,6 +892,7 @@ watch(
 )
 
 onMounted(() => {
+  document.addEventListener('selectionchange', saveRange)
   nextTick(() => {
     refresh(true)
     if (typeof ResizeObserver === 'undefined' || !wrapRef.value) return
@@ -759,6 +909,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('selectionchange', saveRange)
   resizeObserver?.disconnect()
   resizeObserver = null
   window.removeEventListener('pointermove', onTableDragMove)

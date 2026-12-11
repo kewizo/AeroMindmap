@@ -130,8 +130,6 @@ export default {
   本地保存: 'Saved locally',
   渲染方式: 'Rendering',
   '自研 SVG': 'Custom SVG',
-  '已核查：导出文件只写入应用私有缓存目录用于系统分享，不会写入相册或公共下载目录；临时文件可在「存储管理」中清理。':
-    "Verified: exported files are written only to the app's private cache for system sharing, never to Photos or public download folders. Temporary files can be cleared in Storage.",
 
   // 使用说明
   文件与新建: 'Files and creation',

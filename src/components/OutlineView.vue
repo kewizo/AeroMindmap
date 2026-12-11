@@ -19,6 +19,8 @@ import {
   setTableCellAlign,
   state,
   toggleCollapse,
+  redo,
+  undo,
   updateNodeStyle,
 } from '../store/mindmap'
 
@@ -92,16 +94,40 @@ const selectedRow = computed(
   () => rows.value.find((row) => row.node.id === state.selectedId) || null
 )
 
+// 缩进/层级指引线横向占用达到半屏时，整块大纲改为横向滚动、内容不换行。
+const viewportWidth = ref(typeof window === 'undefined' ? 0 : window.innerWidth || 0)
+const maxDepth = computed(() => rows.value.reduce((max, row) => Math.max(max, row.depth), 0))
+const indentWidth = computed(() => GUIDE_START + maxDepth.value * GUIDE_UNIT)
+const horizontalOutline = computed(
+  () => viewportWidth.value > 0 && indentWidth.value >= viewportWidth.value / 2
+)
+
+function syncViewportWidth() {
+  viewportWidth.value = (typeof window === 'undefined' ? 0 : window.innerWidth) || 0
+}
+
 const selectedNode = computed(() => {
   const row = selectedRow.value
   if (!row) return null
   const style = row.node.style || {}
   return {
-    fontSize: Number(style.fontSize) || (row.depth === 0 ? 17 : 14),
+    fontSize: Math.min(
+      36,
+      Math.max(10, Number(style.fontSize) || (row.depth === 0 ? 17 : 14))
+    ),
     bold: typeof style.bold === 'boolean' ? style.bold : row.depth <= 1,
     italic: !!style.italic,
     underline: !!style.underline,
-    align: ['left', 'center', 'right'].includes(style.align) ? style.align : 'center',
+    // 大纲默认左对齐，只有段落被显式设置过才继承导图的 center/right。
+    align: (() => {
+      const paragraph = row.node.paragraphs?.[0]
+      if (paragraph?.alignExplicit === true) {
+        return paragraph.align === 'center' || paragraph.align === 'right'
+          ? paragraph.align
+          : 'left'
+      }
+      return 'left'
+    })(),
     textColor: style.color || '',
     bg: style.bg || '',
   }
@@ -109,25 +135,95 @@ const selectedNode = computed(() => {
 
 const canAddRow = computed(() => !!selectedRow.value)
 
-// 光标所在行，用于格式栏显示/操作当前行的对齐。
-const caretLine = ref(0)
-const activeLineAlign = computed(() => {
-  // 大纲始终左对齐，不读取导图段落对齐。
-  return 'left'
-})
+// 光标所在行的格式状态，用于格式栏显示/操作当前行。
+const caretFormat = ref(null)
+const rowEditors = new Map()
 
-function syncCaretLine() {
+function setRowEditor(id, editor) {
+  if (editor) rowEditors.set(id, editor)
+  else rowEditors.delete(id)
+}
+
+function activeRowEditor() {
   const active = document.activeElement
-  if (!active?.classList?.contains('outline-rich-editor')) return
+  if (!active?.classList?.contains('outline-rich-editor')) return null
+  if (active.dataset.nodeId !== state.selectedId) return null
+  return rowEditors.get(state.selectedId) || null
+}
+
+function syncCaretState() {
+  const active = document.activeElement
+  if (!active?.classList?.contains('outline-rich-editor')) {
+    caretFormat.value = null
+    return
+  }
   if (active.dataset.nodeId !== state.selectedId) return
   const anchor = window.getSelection()?.anchorNode
   const element = anchor?.nodeType === 1 ? anchor : anchor?.parentElement
-  const line = Number(element?.closest?.('.outline-line')?.dataset.line)
-  caretLine.value = Number.isFinite(line) ? line : 0
+  const lineEl = element?.closest?.('.outline-line')
+  const computed = element ? getComputedStyle(element) : null
+  let bold = false
+  let italic = false
+  let underline = false
+  try {
+    bold = document.queryCommandState('bold')
+    italic = document.queryCommandState('italic')
+    underline = document.queryCommandState('underline')
+  } catch {
+    /* queryCommandState 在部分 WebView 中不可用时保持节点级状态 */
+  }
+  caretFormat.value = {
+    bold,
+    italic,
+    underline,
+    color: computed?.color || '',
+    fontSize: computed?.fontSize || '',
+    align: lineEl?.style?.textAlign || '',
+  }
 }
 
-onMounted(() => document.addEventListener('selectionchange', syncCaretLine))
-onBeforeUnmount(() => document.removeEventListener('selectionchange', syncCaretLine))
+// 未在输入时，Ctrl/Cmd+Z 与导图一样走文件级撤销/重做。
+function onGlobalKeyDown(event) {
+  const active = document.activeElement
+  if (active?.isContentEditable || active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA') {
+    return
+  }
+  if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+  const key = event.key.toLowerCase()
+  if (key === 'z') {
+    event.preventDefault()
+    if (event.shiftKey) redo()
+    else undo()
+  } else if (key === 'y') {
+    event.preventDefault()
+    redo()
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('selectionchange', syncCaretState)
+  window.addEventListener('keydown', onGlobalKeyDown)
+  window.addEventListener('resize', syncViewportWidth)
+  window.addEventListener('orientationchange', syncViewportWidth)
+  syncViewportWidth()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('selectionchange', syncCaretState)
+  window.removeEventListener('keydown', onGlobalKeyDown)
+  window.removeEventListener('resize', syncViewportWidth)
+  window.removeEventListener('orientationchange', syncViewportWidth)
+})
+
+// 提交或行数变化后，让其它行按最新宽度重新测量，避免同字号显示大小不一致。
+function scheduleReflow() {
+  nextTick(() => {
+    requestAnimationFrame(() => {
+      rowEditors.forEach((editor, id) => {
+        if (id !== state.selectedId) editor?.remeasure?.()
+      })
+    })
+  })
+}
 
 function focusRow(id) {
   nextTick(() => {
@@ -145,6 +241,7 @@ function focusRow(id) {
 
 function onFocus(row) {
   select(row.node.id)
+  nextTick(syncCaretState)
 }
 
 function addRow() {
@@ -345,6 +442,15 @@ function toggleRow(row) {
 function applyFormat({ type, value }) {
   const node = selectedNode.value
   if (!node) return
+  // 光标在富文本行内且有选区时，B/I/U/颜色/字号作用在选区上，与导图节点编辑一致。
+  if (type !== 'align' && type !== 'bg') {
+    const editor = activeRowEditor()
+    if (editor?.applyInlineFormat?.(type, value)) {
+      syncCaretState()
+      scheduleReflow()
+      return
+    }
+  }
   if (type === 'size') updateNodeStyle({ fontSize: value })
   else if (type === 'align') {
     if (cellSelection.id === state.selectedId && cellSelection.row >= 0 && cellSelection.col >= 0) {
@@ -359,6 +465,7 @@ function applyFormat({ type, value }) {
   else if (type === 'underline') updateNodeStyle({ underline: !node.underline })
   else if (type === 'color') updateNodeStyle({ color: value })
   else if (type === 'bg') updateNodeStyle({ bg: value })
+  scheduleReflow()
 }
 
 function rowStyle(row) {
@@ -412,8 +519,8 @@ function linkStyle(row) {
       v-if="selectedNode && !state.readOnly"
       class="outline-format"
       :node="selectedNode"
-      :align="activeCellAlign() || activeLineAlign"
-      hide-align
+      :align="activeCellAlign() || caretFormat?.align || selectedNode.align"
+      :format="caretFormat"
       hide-bg
       @apply="applyFormat"
     >
@@ -487,7 +594,7 @@ function linkStyle(row) {
       </template>
     </FormatBar>
 
-    <div class="outline-list">
+    <div class="outline-list" :class="{ 'outline-horizontal': horizontalOutline }">
       <div
         v-for="row in rows"
         :key="row.node.id"
@@ -509,6 +616,7 @@ function linkStyle(row) {
         <div class="outline-main">
           <div class="outline-title-line">
             <OutlineRichEditor
+              :ref="(el) => setRowEditor(row.node.id, el)"
               :node="row.node"
               :depth="row.depth"
               :readonly="state.readOnly"
@@ -516,6 +624,7 @@ function linkStyle(row) {
               @enter="addRowSibling(row)"
               @tab="onTabRow(row, $event)"
               @remove-empty="onEmptyBackspace(row)"
+              @reflow="scheduleReflow"
             />
             <span v-if="row.node.link" class="outline-tag">{{ t('链接') }}</span>
           </div>

@@ -1,5 +1,5 @@
 <script setup>
-import { EditorContent, useEditor } from '@tiptap/vue-3'
+import { useEditor } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import Underline from '@tiptap/extension-underline'
 import TextStyle from '@tiptap/extension-text-style'
@@ -34,15 +34,21 @@ const NodeTableRow = TableRow.extend({
   },
 })
 
-const emit = defineEmits(['update', 'measure', 'commit', 'cancel', 'blur', 'history'])
+const emit = defineEmits(['update', 'measure', 'commit', 'cancel', 'blur', 'history', 'style'])
 
 const root = ref(null)
+// 编辑器的挂载点：ProseMirror DOM 只在这里挂载一次，重渲染不搬动它，光标不会被重置。
+const mountEl = ref(null)
 let lastPayload = null
 let loading = false
 let composing = false
 let measureTimer = 0
 // 编辑浮层的缩放系数：表格列宽/行高、字号都以节点坐标系存储，读写时按视口缩放换算。
 let viewScale = 1
+// 装载时的节点级样式；用于判断行内格式是否需要回写节点基础样式。
+let baseStyle = {}
+// 最近一次非空选区：工具栏按下时若编辑器已失焦，用它恢复选区，保证格式只作用于选中文字。
+let lastTextSelection = null
 // 用户手动拖拽过的行高（节点坐标系）；读取表格时优先用它们，避免测量误差把行高改回去。
 const rowHeightOverrides = new Map()
 // 每行底边上的行高拖拽句柄（相对编辑浮层定位）。
@@ -389,9 +395,10 @@ function updateFormatState() {
   if (!editor) return
   const selection = editor.state.selection
   const paragraph = selection.$from?.parent
-  editorState.bold = editor.isActive('bold')
-  editorState.italic = editor.isActive('italic')
-  editorState.underline = editor.isActive('underline')
+  // 选区跨格式时按整个选区判断：只有全部文字都带该标记，按钮才高亮。
+  editorState.bold = selectionHasMark(editor, 'bold')
+  editorState.italic = selectionHasMark(editor, 'italic')
+  editorState.underline = selectionHasMark(editor, 'underline')
   const textStyle = editor.getAttributes('textStyle') || {}
   editorState.color = textStyle.color || ''
   editorState.fontSize = textStyle.fontSize || ''
@@ -399,6 +406,86 @@ function updateFormatState() {
   editorState.highlight = editor.isActive('highlight')
   editorState.canUndo = editor.can().undo()
   editorState.canRedo = editor.can().redo()
+}
+
+/** 整节点文本范围（不含末尾表格），用于“未选中文字时格式作用于整个节点”。 */
+function nodeTextRange(editor) {
+  let from = -1
+  let to = -1
+  editor.state.doc.forEach((node, offset) => {
+    if (node.type.name !== 'paragraph') return
+    if (from < 0) from = offset + 1
+    to = offset + 1 + node.content.size
+  })
+  return from < 0 || to <= from ? null : { from, to }
+}
+
+/** 当前光标 / 选区是否带某个行内标记；选区里只要有一段没带就算未命中。 */
+function rangeHasMarkAll(editor, name, from, to) {
+  const type = editor.schema.marks[name]
+  if (!type || to <= from) return false
+  let seen = false
+  let all = true
+  editor.state.doc.nodesBetween(from, to, (node) => {
+    if (!node.isText || !node.text) return true
+    seen = true
+    if (!type.isInSet(node.marks)) all = false
+    return true
+  })
+  return seen && all
+}
+
+function selectionHasMark(editor, name) {
+  const { from, to, empty } = editor.state.selection
+  if (empty) return editor.isActive(name)
+  return rangeHasMarkAll(editor, name, from, to)
+}
+
+/**
+ * 工具栏按下时编辑器可能已失焦并丢掉选中的一段文字；
+ * 此时恢复最近一次非空选区，避免格式被当成“无选区”而作用到整段/整节点。
+ */
+function ensureFormatSelection(editor) {
+  if (!editor.state.selection.empty || editor.view.hasFocus() || !lastTextSelection) return
+  editor.chain().focus().setTextSelection(lastTextSelection).run()
+}
+
+const MARK_COMMANDS = {
+  bold: { set: 'setBold', unset: 'unsetBold' },
+  italic: { set: 'setItalic', unset: 'unsetItalic' },
+  underline: { set: 'setUnderline', unset: 'unsetUnderline' },
+}
+
+/**
+ * 加粗/倾斜/下划线：有选区只作用于选区，没有选区则作用于整个节点的文字。
+ * 返回本次是“加上”还是“去掉”，以及是否整节点操作。
+ */
+function applyTextMark(type) {
+  const editor = instance.value
+  const commands = MARK_COMMANDS[type]
+  if (!editor || !commands) return null
+  const selection = editor.state.selection
+  if (!selection.empty) {
+    const allMarked = selectionHasMark(editor, type)
+    editor.chain().focus()[allMarked ? commands.unset : commands.set]().run()
+    return { applied: !allMarked, wholeNode: false }
+  }
+  const range = nodeTextRange(editor)
+  if (!range) {
+    const allMarked = editor.isActive(type)
+    editor.chain().focus()[allMarked ? commands.unset : commands.set]().run()
+    return { applied: !allMarked, wholeNode: true }
+  }
+  const allMarked = rangeHasMarkAll(editor, type, range.from, range.to)
+  const caret = selection.from
+  editor
+    .chain()
+    .focus()
+    .setTextSelection(range)
+    [allMarked ? commands.unset : commands.set]()
+    .setTextSelection(Math.min(Math.max(caret, range.from), range.to))
+    .run()
+  return { applied: !allMarked, wholeNode: true }
 }
 
 // 光标在表格内时显示的表格操作条。
@@ -450,8 +537,14 @@ function measureNow(user) {
   }
   const content = element.querySelector('.ProseMirror') || element
   updateRowHandles()
+  // ProseMirror 默认 width:100%，直接量 offsetWidth 永远等于旧卡片宽度，删字后无法收缩。
+  // 先临时切到 max-content 量出内容真实宽度，再还原量高度，确保增删文字/表格/行高都能双向自适应。
+  const prevWidth = content.style.width
+  content.style.width = 'max-content'
+  const width = Math.max(content.offsetWidth, content.scrollWidth)
+  content.style.width = prevWidth
   emit('measure', {
-    w: Math.max(content.offsetWidth, content.scrollWidth),
+    w: width,
     h: Math.max(content.offsetHeight, content.scrollHeight),
     user,
   })
@@ -573,16 +666,38 @@ function applyParagraphFormat(editor, apply) {
     .run()
 }
 
+/** 同步节点基础样式（如整节点加粗），并在本地记下当前值避免重复回写。 */
+function syncBaseMark(type, value) {
+  if (!!baseStyle[type] === !!value) return
+  baseStyle = { ...baseStyle, [type]: value }
+  emit('style', { [type]: value })
+}
+
 function setFormat(type, value) {
   const editor = instance.value
   if (!editor) return
-  if (type === 'bold') editor.chain().focus().toggleBold().run()
-  else if (type === 'italic') editor.chain().focus().toggleItalic().run()
-  else if (type === 'underline') editor.chain().focus().toggleUnderline().run()
-  else if (type === 'color') {
+  ensureFormatSelection(editor)
+  if (type === 'bold' || type === 'italic' || type === 'underline') {
+    const result = applyTextMark(type)
+    if (result?.wholeNode) {
+      // 整个节点切换：同步节点基础样式，保证退出编辑后只读态渲染一致。
+      syncBaseMark(type, result.applied)
+    } else if (result && baseStyle[type]) {
+      // 基础样式为 true 的节点（如根节点默认加粗）：去掉基础样式，只由行内标记决定。
+      syncBaseMark(type, false)
+    }
+  } else if (type === 'color') {
     const color = value || ''
-    if (color) applyParagraphFormat(editor, (chain) => chain.setColor(color))
-    else applyParagraphFormat(editor, (chain) => chain.unsetColor())
+    const { empty } = editor.state.selection
+    if (!empty) {
+      // 有选区时严格只作用于选区，绝不扩散到整段或整个节点。
+      if (color) editor.chain().focus().setColor(color).run()
+      else editor.chain().focus().unsetColor().run()
+    } else if (color) {
+      applyParagraphFormat(editor, (chain) => chain.setColor(color))
+    } else {
+      applyParagraphFormat(editor, (chain) => chain.unsetColor())
+    }
   } else if (type === 'align') {
     editor.chain().focus().setTextAlign(value).run()
     editorState.align = normalizeAlign(value)
@@ -689,6 +804,13 @@ const instance = useEditor({
   },
   onSelectionUpdate({ editor }) {
     payloadSource = editor
+    const selection = editor.state.selection
+    if (!selection.empty) {
+      lastTextSelection = { from: selection.from, to: selection.to }
+    } else if (editor.view.hasFocus()) {
+      // 在编辑器内主动收起光标是有效操作，不能再用旧选区。
+      lastTextSelection = null
+    }
     updateFormatState()
     updateTableMenu()
   },
@@ -728,6 +850,8 @@ function load(options = {}) {
   loading = true
   composing = false
   viewScale = Number(scale) || 1
+  baseStyle = nodeStyle || {}
+  lastTextSelection = null
   rowHeightOverrides.clear()
   rowDrag = null
   rowHandles.value = []
@@ -752,6 +876,7 @@ function load(options = {}) {
 function unload() {
   loading = false
   composing = false
+  lastTextSelection = null
   rowDrag = null
   clearTimeout(rowDragFlushTimer)
   rowDragFlushTimer = 0
@@ -761,8 +886,9 @@ function unload() {
   instance.value?.commands.blur()
 }
 
+// 恢复编辑器焦点时保持当前选区，绝不把光标挪到末尾。
 function focus() {
-  instance.value?.commands.focus('end')
+  instance.value?.commands.focus()
 }
 
 function getPayload() {
@@ -795,6 +921,15 @@ function redo() {
   return true
 }
 
+// 把 ProseMirror 的 DOM 一次性挂到固定容器里；之后无论怎么重渲染都不再搬动它。
+function mountEditor() {
+  const editor = instance.value
+  const target = mountEl.value
+  if (!editor || !target) return
+  const dom = editor.options.element
+  if (dom && dom.parentNode !== target) target.appendChild(dom)
+}
+
 onMounted(() => {
   editorActions.setFormat = setFormat
   editorActions.toggleHighlight = () => setFormat('highlight')
@@ -802,6 +937,8 @@ onMounted(() => {
   editorActions.undo = undo
   editorActions.redo = redo
   editorActions.focus = focus
+  mountEditor()
+  nextTick(mountEditor)
 })
 
 onBeforeUnmount(() => {
@@ -820,7 +957,8 @@ defineOptions({ name: 'NodeEditorOverlay' })
 
 <template>
   <div ref="root" class="node-editor-tiptap">
-    <EditorContent v-if="instance" :editor="instance" />
+    <!-- 固定挂载点：只用 DOM 方式挂载一次编辑器，避免组件重渲染时移动 ProseMirror 节点导致光标跳到末尾。 -->
+    <div ref="mountEl" class="node-editor-mount"></div>
     <!-- 每行底边一个行高拖拽句柄：拖动即可单独调整这一行的高度。 -->
     <div
       v-for="handle in rowHandles"

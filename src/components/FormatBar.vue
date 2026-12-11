@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { t } from '../i18n'
+import { editorActions } from '../editor/bridge'
 
 const props = defineProps({
   node: { type: Object, required: true },
@@ -81,6 +82,11 @@ function apply(type, value) {
   emit('apply', { type, value })
 }
 
+// 工具栏按下时告知画布保持编辑态与选区，避免按钮抢焦点导致刚选中的文字丢失。
+function onInteract() {
+  editorActions.keepEditing?.()
+}
+
 function changeSize(delta) {
   const next = Math.min(32, Math.max(10, size.value + delta))
   if (next !== size.value) apply('size', next)
@@ -130,7 +136,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="format-bar" role="toolbar" :aria-label="t('节点格式')">
+  <div class="format-bar" data-format-bar role="toolbar" :aria-label="t('节点格式')" @pointerdown="onInteract">
     <slot name="leading"></slot>
     <button
       class="fmt-btn strong"
@@ -231,7 +237,7 @@ onBeforeUnmount(() => {
         ref="palettePanel"
         class="color-popover"
         :style="{ left: `${palettePos.left}px`, top: `${palettePos.top}px` }"
-        @pointerdown.stop
+        @pointerdown.stop="onInteract"
       >
         <button
           v-for="color in MORE_COLORS"

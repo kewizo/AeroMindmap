@@ -75,9 +75,11 @@ export function normalizeParagraphs(list, fallbackAlign = 'center') {
   const result = source.map((item) => ({
     text: String(item?.text ?? ''),
     align: isValidAlign(item?.align) ? item.align : fallback,
+    // 是否被用户显式设置过对齐：大纲默认左对齐，只有显式设置才沿用 center/right。
+    alignExplicit: item?.alignExplicit === true,
     html: typeof item?.html === 'string' ? item.html : '',
   }))
-  if (!result.length) result.push({ text: '', align: fallback, html: '' })
+  if (!result.length) result.push({ text: '', align: fallback, alignExplicit: false, html: '' })
   return result
 }
 
@@ -90,6 +92,8 @@ export function paragraphsFromLegacy(node) {
   const paragraphs = lines.map((text, index) => ({
     text,
     align: isValidAlign(aligns[index]) ? aligns[index] : fallback,
+    // 老文档的 lineAligns 视为用户显式设置，大纲继续沿用。
+    alignExplicit: isValidAlign(aligns[index]),
     html: richLines[index] || '',
   }))
   // 旧渲染会丢弃末尾占位换行产生的空行，迁移时保持同样视觉。

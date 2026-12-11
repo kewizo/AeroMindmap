@@ -20,6 +20,8 @@ export const editorActions = {
   redo: null,
   // 由画布注册：全局撤销前先把进行中的编辑会话合并成一条记录。
   commitEditing: null,
+  // 由画布注册：点击格式工具栏期间保持编辑会话与选区。
+  keepEditing: null,
   setFormat: null,
   toggleHighlight: null,
   lineBreak: null,
@@ -40,6 +42,7 @@ export function resetEditorState() {
   editorActions.undo = null
   editorActions.redo = null
   editorActions.commitEditing = null
+  editorActions.keepEditing = null
   editorActions.setFormat = null
   editorActions.toggleHighlight = null
   editorActions.lineBreak = null

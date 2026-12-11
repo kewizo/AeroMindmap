@@ -357,12 +357,18 @@ function removeLink() {
       <input ref="fileInput" type="file" accept="image/*" hidden @change="onImageChange" />
     </div>
 
-    <div class="bottom-toolbar" role="toolbar" :aria-label="t('节点操作')">
+    <div
+      class="bottom-toolbar"
+      role="toolbar"
+      :aria-label="t('节点操作')"
+      @pointerdown="editorActions.keepEditing?.()"
+    >
       <button
         class="tool-btn"
         :title="t('新增分支')"
         :aria-label="t('新增分支')"
         :disabled="state.readOnly"
+        @mousedown.prevent
         @click="addChild()"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -378,6 +384,7 @@ function removeLink() {
         :title="t('新增同类节点')"
         :aria-label="t('新增同类节点')"
         :disabled="state.readOnly || !canSibling"
+        @mousedown.prevent
         @click="addSibling()"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">

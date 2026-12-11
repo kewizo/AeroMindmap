@@ -866,7 +866,7 @@ export function moveNode(id, targetId) {
 }
 
 /** 拖动提交：把 id 移到 parentId 的第 index 个位置，改父级与排序一次完成。 */
-export function moveNodeTo(id, parentId, index) {
+export function moveNodeTo(id, parentId, index, options = {}) {
   const hit = findNode(id)
   const targetHit = findNode(parentId)
   if (!hit || !hit.parent || !targetHit) return false
@@ -877,6 +877,14 @@ export function moveNodeTo(id, parentId, index) {
   if (oldParent === targetHit.node) {
     if (oldIndex < insertIndex) insertIndex -= 1
     if (insertIndex === oldIndex) return false
+  }
+  // 编辑期间拖动节点：只改结构，不结束编辑、不单独记历史（并入这次编辑的记录）。
+  if (options.keepEditing === true && state.editingId) {
+    if (oldIndex >= 0) oldParent.children.splice(oldIndex, 1)
+    targetHit.node.children.splice(insertIndex, 0, hit.node)
+    targetHit.node.collapsed = false
+    touch()
+    return true
   }
   commit(() => {
     if (oldIndex >= 0) oldParent.children.splice(oldIndex, 1)
@@ -940,12 +948,38 @@ function buildParagraphList(node, plainLines, htmlLines = []) {
   return plainLines.map((text, index) => ({
     text: String(text ?? ''),
     align: isValidAlign(old[index]?.align) ? old[index].align : fallback,
+    alignExplicit: old[index]?.alignExplicit === true,
     html: htmlLines[index] || '',
   }))
 }
 
 function writeParagraphs(node, list) {
   applyParagraphsToNode(node, list, paragraphFallback(node))
+}
+
+/** 编辑器 payload 不带显式对齐标记，按下标继承已有标记，避免改文字后大纲对齐被重置。 */
+function keepParagraphFlags(node, list) {
+  const old = Array.isArray(node?.paragraphs) ? node.paragraphs : []
+  return list.map((item, index) => ({
+    ...item,
+    alignExplicit: item.alignExplicit === true || old[index]?.alignExplicit === true,
+  }))
+}
+
+/** 段落逐项比较：对齐也是段落数据的一部分，不能只看 text / rich。 */
+function paragraphsEqual(a, b) {
+  const left = Array.isArray(a) ? a : []
+  const right = Array.isArray(b) ? b : []
+  if (left.length !== right.length) return false
+  return left.every((item, index) => {
+    const other = right[index] || {}
+    return (
+      String(item?.text ?? '') === String(other?.text ?? '') &&
+      String(item?.align ?? '') === String(other?.align ?? '') &&
+      (item?.alignExplicit === true) === (other?.alignExplicit === true) &&
+      String(item?.html ?? '') === String(other?.html ?? '')
+    )
+  })
 }
 
 export function setText(id, text) {
@@ -1003,7 +1037,7 @@ export function setRich(id, html) {
 export function setNodeParagraphs(id, paragraphs) {
   const hit = findNode(id)
   if (!hit) return
-  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const list = keepParagraphFlags(hit.node, normalizeParagraphs(paragraphs, paragraphFallback(hit.node)))
   const nextText = paragraphsToText(list)
   const nextRich = paragraphsToRich(list)
   if (hit.node.text === nextText && hit.node.rich === nextRich) {
@@ -1019,10 +1053,8 @@ export function setNodeParagraphsLive(id, paragraphs) {
   if (state.readOnly) return
   const hit = findNode(id)
   if (!hit) return
-  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
-  const nextText = paragraphsToText(list)
-  const nextRich = paragraphsToRich(list)
-  if (hit.node.text === nextText && hit.node.rich === nextRich) return
+  const list = keepParagraphFlags(hit.node, normalizeParagraphs(paragraphs, paragraphFallback(hit.node)))
+  if (paragraphsEqual(hit.node.paragraphs, list)) return
   writeParagraphs(hit.node, list)
   touch()
 }
@@ -1032,24 +1064,19 @@ export function setNodeEditorLive(id, paragraphs, highlightRanges, table) {
   if (state.readOnly) return
   const hit = findNode(id)
   if (!hit) return
-  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const list = keepParagraphFlags(hit.node, normalizeParagraphs(paragraphs, paragraphFallback(hit.node)))
   const nextText = paragraphsToText(list)
-  const nextRich = paragraphsToRich(list)
   const nextRanges = normalizeHighlightRanges(highlightRanges, nextText.length)
   const prevRanges = normalizeHighlightRanges(hit.node.style?.highlightRanges, nextText.length)
   const nextTable = table === undefined ? hit.node.table : normalizeTable(table)
+  // 段落（含对齐与行内标记）、荧光范围、表格任一变化都要写回。
+  const paragraphsChanged = !paragraphsEqual(hit.node.paragraphs, list)
+  const rangesChanged = JSON.stringify(prevRanges) !== JSON.stringify(nextRanges)
   const tableChanged =
     JSON.stringify(nextTable || null) !== JSON.stringify(hit.node.table || null)
-  if (
-    hit.node.text === nextText &&
-    hit.node.rich === nextRich &&
-    JSON.stringify(prevRanges) === JSON.stringify(nextRanges) &&
-    !tableChanged
-  ) {
-    return
-  }
-  writeParagraphs(hit.node, list)
-  hit.node.style = { ...hit.node.style, highlightRanges: nextRanges }
+  if (!paragraphsChanged && !rangesChanged && !tableChanged) return
+  if (paragraphsChanged) writeParagraphs(hit.node, list)
+  if (rangesChanged) hit.node.style = { ...hit.node.style, highlightRanges: nextRanges }
   if (tableChanged) hit.node.table = nextTable || null
   touch()
 }
@@ -1089,19 +1116,24 @@ export function commitNodeEditorContent(
     if (state.editingId === id) state.editingId = null
     return
   }
-  // 编辑过程中内容已实时写入 state.doc（保持画面同步）。先判断“当前文档”是否已偏离
-  // 进入编辑前的快照：没有偏离说明只是进出编辑，不写数据也不留撤销记录。
-  const changed = baseSnapshot
-    ? historySignature(baseSnapshot) !== historySignature(snapshot())
-    : true
-  if (!changed) {
-    if (state.editingId === id) state.editingId = null
-    return
-  }
-  const list = normalizeParagraphs(paragraphs, paragraphFallback(hit.node))
+  const list = keepParagraphFlags(hit.node, normalizeParagraphs(paragraphs, paragraphFallback(hit.node)))
   const nextText = paragraphsToText(list)
   const nextRanges = normalizeHighlightRanges(highlightRanges, nextText.length)
   const nextTable = table === undefined ? hit.node.table : normalizeTable(table)
+  // 编辑期间内容已实时写入 state.doc；这里再按“提交的最终内容”兜底比较一次，
+  // 确保对齐等只改段落属性、不改 text/rich 的修改也一定写回。
+  const payloadChanged =
+    !paragraphsEqual(hit.node.paragraphs, list) ||
+    JSON.stringify(normalizeHighlightRanges(hit.node.style?.highlightRanges, nextText.length)) !==
+      JSON.stringify(nextRanges) ||
+    JSON.stringify(nextTable || null) !== JSON.stringify(hit.node.table || null)
+  const baseChanged = baseSnapshot
+    ? historySignature(baseSnapshot) !== historySignature(snapshot())
+    : true
+  if (!payloadChanged && !baseChanged) {
+    if (state.editingId === id) state.editingId = null
+    return
+  }
   writeParagraphs(hit.node, list)
   hit.node.table = nextTable || null
   hit.node.style = {
@@ -1110,7 +1142,7 @@ export function commitNodeEditorContent(
     ...(stylePatch || {}),
   }
   // 文字、格式、表格单元格内容、行高改动全部合并进同一条文件级撤销记录。
-  if (baseSnapshot) pushHistorySnapshot(baseSnapshot, id)
+  if (baseChanged && baseSnapshot) pushHistorySnapshot(baseSnapshot, id)
   touch()
   if (state.editingId === id) state.editingId = null
 }
@@ -1216,9 +1248,10 @@ export function setParagraphAlign(index, align, id = state.selectedId) {
   const fallback = paragraphFallback(hit.node)
   const list = normalizeParagraphs(hit.node.paragraphs, fallback)
   const target = Math.max(0, Math.min(list.length - 1, Math.round(Number(index) || 0)))
-  if (list[target].align === value) return
+  // 即使值相同，也要记录“用户显式设置过”，大纲据此决定是否沿用默认左对齐。
+  if (list[target].align === value && list[target].alignExplicit === true) return
   commit(() => {
-    list[target] = { ...list[target], align: value }
+    list[target] = { ...list[target], align: value, alignExplicit: true }
     writeParagraphs(hit.node, list)
   }, id)
 }
@@ -1237,6 +1270,7 @@ export function setNodeAlignAll(align, id = state.selectedId) {
   const list = normalizeParagraphs(hit.node.paragraphs, fallback).map((item) => ({
     ...item,
     align: value,
+    alignExplicit: true,
   }))
   commit(() => writeParagraphs(hit.node, list), id)
 }

@@ -15,7 +15,6 @@ import {
   commitNodeEditorContent,
   consumeFreshEdit,
   cancelNodeEditorEdit,
-  discardEmptyNode,
   setNodeStyleLive,
   historyFocus,
   setNodeEditorLive,
@@ -25,13 +24,13 @@ import {
   findNode,
   getSelected,
   hasClipboard,
+  moveNodeTo,
   pasteSubtree,
   recordHistory,
   removeNode,
   removeNodeImage,
   removeNodeTable,
   removeRelation,
-  moveNodeTo,
   select,
   setNodeParagraphs,
   setNodeParagraphsLive,
@@ -56,6 +55,13 @@ const svg = ref(null)
 const sceneRef = ref(null)
 const editorRef = ref(null)
 const nodeEditorRef = ref(null)
+// 编辑浮层 DOM：键盘弹出后按它的实际位置决定画布需要上移多少。
+const editorEl = ref(null)
+// 键盘避让位移（CSS 像素）：直接平移画布视图，让节点与卡片一起进入可视区。
+let keyboardShift = 0
+let editorLiftRaf = 0
+// 键盘收起时的布局视口高度基准；用于判断 adjustResize 型键盘（APK）是否弹出。
+let layoutViewportBaseline = 0
 // 编辑态下按编辑器实际内容撑开节点卡片；只在用户输入后才启用，避免刚进入编辑时尺寸跳动。
 const editorBox = ref({ w: 0, h: 0 })
 const editorAutoGrow = ref(false)
@@ -98,6 +104,9 @@ let longPressConsumed = false
 let suppressBackgroundDblClickUntil = 0
 let backgroundTap = null
 let suppressEditorBlur = false
+// 点击格式工具栏时短暂抑制失焦提交，避免工具栏交互被当成“退出编辑”。
+let toolbarInteracting = false
+let toolbarBlurTimer = 0
 let renamePendingId = null
 let renameToken = 0
 const dragState = ref(null)
@@ -845,6 +854,79 @@ const editorStyle = computed(() => {
   }
 })
 
+/* ------------------------------ 键盘避让 ------------------------------ */
+
+// iOS / Android Chrome 只缩 visualViewport；Capacitor WebView（adjustResize）直接缩布局视口。
+// 两种外壳用同一个“可视下边界”收敛：取底部工具栏上沿与键盘上沿中更靠上的一个。
+function keyboardVisualInset() {
+  if (typeof window === 'undefined') return 0
+  const viewport = window.visualViewport
+  const layoutHeight = window.innerHeight || document.documentElement.clientHeight || 0
+  const visualHeight = viewport?.height || layoutHeight
+  const raw = layoutHeight - visualHeight - (viewport?.offsetTop || 0)
+  return raw > 90 ? Math.round(raw) : 0
+}
+
+function keyboardLayoutShrink() {
+  if (typeof window === 'undefined') return 0
+  const height = window.innerHeight || 0
+  if (!height) return 0
+  // 键盘收起（或旋转、地址栏展开）后刷新基准；只有明显变矮才当成键盘。
+  if (!layoutViewportBaseline || height > layoutViewportBaseline) {
+    layoutViewportBaseline = height
+    return 0
+  }
+  return layoutViewportBaseline - height > 120 ? layoutViewportBaseline - height : 0
+}
+
+function restoreKeyboardShift() {
+  if (!keyboardShift) return
+  view.y += keyboardShift
+  keyboardShift = 0
+}
+
+function measureEditorLift() {
+  editorLiftRaf = 0
+  const node = editingNode.value
+  const el = editorEl.value
+  if (!node || !el || typeof window === 'undefined') {
+    restoreKeyboardShift()
+    return
+  }
+  // 键盘收起后恢复原视图；只有键盘在场时才把内容整体上移。
+  if (!keyboardVisualInset() && !keyboardLayoutShrink()) {
+    restoreKeyboardShift()
+    return
+  }
+  // 手势中的临时视图优先，等手势结束再测量，避免互相覆盖。
+  if (transientView || viewTransient) return
+  const rect = el.getBoundingClientRect()
+  const canvasTop = wrap.value?.getBoundingClientRect().top || 0
+  const viewport = window.visualViewport
+  const viewportBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight
+  // 可视下边界：优先贴着底部工具栏上沿，其次才是键盘/可视区上沿。
+  let boundary = Math.min(window.innerHeight, viewportBottom) - 8
+  const toolbar = document.querySelector('.bottom-toolbar')
+  if (toolbar) boundary = Math.min(boundary, toolbar.getBoundingClientRect().top - 8)
+  const overflow = rect.bottom - boundary
+  if (overflow <= 0.5) return
+  // 不强制居中：只上移到刚好露出，同时不把节点顶部推出画布可视区。
+  const topRoom = Math.max(0, rect.top - canvasTop - 8)
+  const shift = Math.round(Math.min(overflow, topRoom))
+  if (shift <= 0) return
+  view.y -= shift
+  keyboardShift += shift
+}
+
+function scheduleEditorLift() {
+  if (typeof window === 'undefined') return
+  if (editorLiftRaf) cancelAnimationFrame(editorLiftRaf)
+  // 等底部工具栏先按 visualViewport 摆好，再测量两者的真实位置。
+  editorLiftRaf = requestAnimationFrame(() => {
+    editorLiftRaf = requestAnimationFrame(measureEditorLift)
+  })
+}
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
@@ -1444,7 +1526,10 @@ function finishNodeDrag(cancelled = false) {
     return
   }
   const slot = drag.hover
-  const moved = slot ? moveNodeTo(drag.id, slot.parentId, slot.index) : false
+  // 编辑期间拖动节点：保持编辑态与光标，历史并入这次编辑记录。
+  const moved = slot
+    ? moveNodeTo(drag.id, slot.parentId, slot.index, { keepEditing: !!state.editingId })
+    : false
   if (!moved) {
     // 没有可提交的落点：160ms 回弹到原位，不改数据。
     drag.hover = null
@@ -1527,8 +1612,26 @@ function onNodePointerDown(event, node) {
     }
     return
   }
-  if (state.editingId === node.id) return
-  if (state.editingId && state.editingId !== node.id) commitEdit()
+  if (state.editingId) {
+    // 编辑中按下任意节点：先不结束编辑、不切选中。拖动保持编辑态；
+    // 只有“按在别的节点上且松手没拖动”才切换选中并提交这次编辑。
+    const sameNode = state.editingId === node.id
+    suppressEditorBlur = true
+    closeNodeMenu()
+    selectedRelation.value = null
+    nodeTap = {
+      node,
+      x: event.clientX,
+      y: event.clientY,
+      at: performance.now(),
+      pointerId: event.pointerId,
+      readOnly: false,
+      keepEditing: true,
+      switchOnTap: !sameNode,
+    }
+    if (!sameNode) armNodeLongPress(node)
+    return
+  }
   closeNodeMenu()
   selectedRelation.value = null
   select(node.id)
@@ -1585,6 +1688,7 @@ function onGlobalPointerUp(event) {
     clearNodeLongPress()
     nodeTap = null
     cancelLongPress()
+    suppressEditorBlur = false
     return
   }
   clearNodeLongPress()
@@ -1593,6 +1697,7 @@ function onGlobalPointerUp(event) {
     if (pointers.size === 0) pinched = false
     nodeTap = null
     cancelLongPress()
+    suppressEditorBlur = false
     return
   }
   if (tableDrag.value) {
@@ -1603,15 +1708,22 @@ function onGlobalPointerUp(event) {
   if (dragState.value) {
     const drag = dragState.value
     const cancelled = event?.type === 'pointercancel'
+    // 编辑期间拖动节点结束后保持编辑态与光标位置。
+    const keepEditing = !!state.editingId
     // 已进入移动状态但松手时几乎没有位移：退出移动，按长按打开菜单。
     if (!cancelled && drag.maxDistance < NODE_LONG_PRESS_MAX_MOVE) {
       const node = drag.node
       endDragState()
-      select(node.id)
-      lastTap = { id: null, at: 0 }
-      openNodeMenu(event.clientX, event.clientY, node)
+      if (keepEditing) {
+        restoreEditingFocus()
+      } else {
+        select(node.id)
+        lastTap = { id: null, at: 0 }
+        openNodeMenu(event.clientX, event.clientY, node)
+      }
     } else {
       finishNodeDrag(cancelled)
+      if (keepEditing) restoreEditingFocus()
     }
     return
   }
@@ -1620,7 +1732,17 @@ function onGlobalPointerUp(event) {
       Math.abs(event.clientX - nodeTap.x) > NODE_TAP_MAX_MOVE ||
       Math.abs(event.clientY - nodeTap.y) > NODE_TAP_MAX_MOVE
     if (!moved && event?.type !== 'pointercancel') {
-      if (!nodeTap.readOnly && performance.now() - nodeTap.at >= NODE_LONG_PRESS_MS) {
+      if (nodeTap.keepEditing) {
+        if (nodeTap.switchOnTap) {
+          // 按在别的节点上并松手：现在才提交这次编辑并切换选中。
+          commitEdit()
+          suppressEditorBlur = false
+          handleNodeTap(nodeTap.node)
+        } else {
+          // 按住编辑中的节点又松开：不切选中、不开菜单，只把焦点还给编辑器。
+          restoreEditingFocus()
+        }
+      } else if (!nodeTap.readOnly && performance.now() - nodeTap.at >= NODE_LONG_PRESS_MS) {
         // 编辑态按住后松手：位移不足按长按处理。
         lastTap = { id: null, at: 0 }
         clearTapCenter()
@@ -1629,6 +1751,8 @@ function onGlobalPointerUp(event) {
       } else {
         handleNodeTap(nodeTap.node)
       }
+    } else if (nodeTap.keepEditing) {
+      restoreEditingFocus()
     }
     nodeTap = null
   }
@@ -1837,10 +1961,11 @@ function onPointerUp(event) {
     if (isTap) {
       exitEditingFromBlank()
     } else {
-      const focusTarget = cellInputRef.value || editorRef.value
-      // 拖动结束后恢复编辑焦点，等 blur 事件过去再解除保护。
+      // 拖动结束后恢复编辑焦点（保留原光标），等 blur 事件过去再解除保护。
+      const cellInput = cellInputRef.value
       nextTick(() => {
-        focusTarget?.focus()
+        if (cellInput) cellInput.focus()
+        else nodeEditorRef.value?.focus?.()
         suppressEditorBlur = false
       })
     }
@@ -2047,27 +2172,17 @@ function editorPayload() {
   return nodeEditorRef.value?.getPayload?.() || { paragraphs: [], highlightRanges: [] }
 }
 
-function editorPayloadEmpty(payload, node) {
-  const noText = !payload.paragraphs?.some((item) => String(item.text || '').trim())
-  return noText && !node?.image && !node?.table
-}
-
 /**
  * 结束一次编辑会话：把编辑器最新内容合并成一条全局撤销记录。
- * keepSelection 用于“切到别的节点”时静默收尾，不抢占新节点的选中态。
+ * 内容没有变化时由 store 自行跳过，不会产生多余的历史记录。
  */
-function commitEditorSession(id, { keepSelection = false } = {}) {
+function commitEditorSession(id) {
   if (!id) return false
   const node = findNode(id)?.node
   const payload = editorPayload()
-  if (freshEditActive && editorPayloadEmpty(payload, node)) {
-    freshEditActive = false
-    discardEmptyNode(id, { keepSelection })
-    editorBaseSnapshot = ''
-    editorPendingStyle = null
-    return false
-  }
   freshEditActive = false
+  // 新建节点即使没输入文字也保留下来：提交逻辑本身无变化时不会写历史。
+  if (!node) return false
   commitNodeEditorContent(
     id,
     payload.paragraphs,
@@ -2094,6 +2209,8 @@ function onEditorMeasure({ w, h, user }) {
   if (!state.editingId) return
   editorBox.value = { w, h }
   if (user) editorAutoGrow.value = true
+  // 内容撑高后重新判断是否需要为键盘让位。
+  scheduleEditorLift()
 }
 
 function onEditorHistory() {
@@ -2111,7 +2228,7 @@ function applyParagraphAlignToDom(index, value) {
 }
 
 function onEditorBlur() {
-  if (suppressEditorBlur) return
+  if (suppressEditorBlur || toolbarInteracting) return
   commitEdit()
 }
 
@@ -2124,23 +2241,36 @@ function keepEditingForMedia() {
   }, 0)
 }
 
+// 点击格式工具栏时保持编辑会话与选区，让格式命令仍作用在编辑器上。
+function keepEditingForToolbar() {
+  if (!state.editingId) return
+  toolbarInteracting = true
+  clearTimeout(toolbarBlurTimer)
+  toolbarBlurTimer = setTimeout(() => {
+    toolbarInteracting = false
+  }, 400)
+}
+
+// 拖动/平移结束后把焦点还给编辑器；focus 本身保持原选区，不会把光标挪到末尾。
+function restoreEditingFocus() {
+  if (!state.editingId) {
+    suppressEditorBlur = false
+    return
+  }
+  nextTick(() => {
+    nodeEditorRef.value?.focus?.()
+    suppressEditorBlur = false
+    // 拖动/平移改变了节点位置，重新判断是否需要为键盘让位。
+    scheduleEditorLift()
+  })
+}
+
 function onCellBlur() {
   if (suppressEditorBlur) return
   commitCellEdit()
 }
 
 function cancelEditing() {
-  const id = state.editingId
-  if (id && freshEditActive) {
-    const node = findNode(id)?.node
-    if (editorPayloadEmpty(editorPayload(), node)) {
-      freshEditActive = false
-      discardEmptyNode(id)
-      editorBaseSnapshot = ''
-      editorPendingStyle = null
-      return
-    }
-  }
   freshEditActive = false
   if (editorBaseSnapshot && JSON.stringify(state.doc) !== editorBaseSnapshot) {
     cancelNodeEditorEdit(editorBaseSnapshot)
@@ -2172,21 +2302,30 @@ function isPlaceholderNode(node) {
 function onEditorInput() {
   editorAutoGrow.value = true
   captureEditorSelection()
-  measureEditorBox()
+  // 不在输入时用容器宽度覆盖测量值：容器宽度依赖编辑内容，覆盖后节点只能变大不能缩小。
   const empty = editorIsEmpty()
   editorEmpty.value = empty
   editorPlaceholder.value = freshEditActive && empty ? '新主题' : ''
 }
 
+/**
+ * 同步量一次编辑内容尺寸（样式/表格操作后立即刷新卡片）。
+ * ProseMirror 的 width:100% 会让容器宽永远等于旧卡片宽，必须临时按 max-content 量真实内容。
+ */
 function measureEditorBox() {
   const el = editorRef.value
   if (!el) {
     editorBox.value = { w: 0, h: 0 }
     return
   }
+  const content = el.querySelector('.ProseMirror') || el
+  const prevWidth = content.style.width
+  content.style.width = 'max-content'
+  const width = Math.max(content.offsetWidth, content.scrollWidth)
+  content.style.width = prevWidth
   editorBox.value = {
-    w: Math.max(el.offsetWidth, el.scrollWidth),
-    h: Math.max(el.offsetHeight, el.scrollHeight),
+    w: width,
+    h: Math.max(content.offsetHeight, content.scrollHeight),
   }
 }
 
@@ -2532,10 +2671,12 @@ function onKeyDown(event) {
 watch(
   () => state.editingId,
   async (id) => {
+    // 退出编辑时恢复键盘避让前的视图；切换编辑对象时视图会被 focusNode 重新定位，无需先回落。
+    if (!id) restoreKeyboardShift()
     // 切换节点 / 退出编辑时先收尾上一个编辑会话，保证这次编辑不会因丢失焦点而漏记历史。
     const previousId = editorNodeId
     if (previousId && previousId !== id && editorBaseSnapshot) {
-      commitEditorSession(previousId, { keepSelection: true })
+      commitEditorSession(previousId)
     }
     editorNodeId = id || null
     editorAutoGrow.value = false
@@ -2554,7 +2695,11 @@ watch(
     const record = layout.value.byId.get(id)
     const node = findNode(id)?.node
     await nextTick()
-    if (record) await focusNode(record)
+    if (record) {
+      // 新节点会被 focusNode 居中，视图是绝对定位，旧的键盘上移量不再适用，直接清零避免重复回补。
+      keyboardShift = 0
+      await focusNode(record)
+    }
     if (state.editingId !== id) return
     nodeEditorRef.value?.load?.({
       paragraphs: node?.paragraphs || [],
@@ -2571,6 +2716,7 @@ watch(
       },
       focusAtStart: freshEditActive,
     })
+    scheduleEditorLift()
   }
 )
 
@@ -2593,19 +2739,31 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('orientationchange', handleResizeFit)
+  window.addEventListener('resize', scheduleEditorLift)
+  window.visualViewport?.addEventListener('resize', scheduleEditorLift)
+  window.visualViewport?.addEventListener('scroll', scheduleEditorLift)
   window.addEventListener('pointermove', onGlobalPointerMove)
   window.addEventListener('pointerup', onGlobalPointerUp)
   window.addEventListener('pointercancel', onGlobalPointerUp)
+  // 记录无键盘时的布局高度基准，供 adjustResize 型键盘判断使用。
+  layoutViewportBaseline = window.innerHeight || 0
   // 全局撤销/重做前先把进行中的编辑合并成一条记录，避免撤销后又被补记一次。
   editorActions.commitEditing = commitEdit
+  editorActions.keepEditing = keepEditingForToolbar
   paintScene(view)
   requestAnimationFrame(() => fitView())
 })
 
 onBeforeUnmount(() => {
   if (editorActions.commitEditing === commitEdit) editorActions.commitEditing = null
+  if (editorActions.keepEditing === keepEditingForToolbar) editorActions.keepEditing = null
+  clearTimeout(toolbarBlurTimer)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('orientationchange', handleResizeFit)
+  window.removeEventListener('resize', scheduleEditorLift)
+  window.visualViewport?.removeEventListener('resize', scheduleEditorLift)
+  window.visualViewport?.removeEventListener('scroll', scheduleEditorLift)
+  if (editorLiftRaf) cancelAnimationFrame(editorLiftRaf)
   window.removeEventListener('pointermove', onGlobalPointerMove)
   window.removeEventListener('pointerup', onGlobalPointerUp)
   window.removeEventListener('pointercancel', onGlobalPointerUp)
@@ -2620,7 +2778,12 @@ onBeforeUnmount(() => {
 })
 
 function handleResizeFit() {
-  setTimeout(() => fitView(), 120)
+  setTimeout(() => {
+    // 旋转/窗口尺寸变化后重新记录无键盘时的布局高度基准。
+    layoutViewportBaseline = window.innerHeight || 0
+    fitView()
+    scheduleEditorLift()
+  }, 120)
 }
 
 defineExpose({ fitView, zoomIn, zoomOut, handleBack })
@@ -3102,6 +3265,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
     </div>
 
     <div
+      ref="editorEl"
       class="node-editor"
       :class="{ 'node-editor-idle': !editingNode }"
       :style="editingNode ? editorStyle : null"
@@ -3114,6 +3278,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
         @cancel="cancelEditing"
         @blur="commitEdit"
         @history="onEditorHistory"
+        @style="applyEditingNodeStyle"
       />
     </div>
 

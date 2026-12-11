@@ -652,18 +652,67 @@ const RELATION_SIDE_VECTOR = {
   top: { x: 0, y: -1 },
   bottom: { x: 0, y: 1 },
 }
-const RELATION_OPPOSITE_SIDE = {
-  left: 'right',
-  right: 'left',
-  top: 'bottom',
-  bottom: 'top',
-}
+const RELATION_SIDE_LIST = ['left', 'right', 'top', 'bottom']
 
 function relationSideBetween(from, to) {
   const dx = to.x - from.x
   const dy = to.y - from.y
   if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 'right' : 'left'
   return dy >= 0 ? 'bottom' : 'top'
+}
+
+/**
+ * 统计每个节点已被分支线占用的边：
+ * 子节点分支在节点朝外的一侧，父级连线在朝向父级的一侧；根节点按实际子节点所在侧统计。
+ */
+function buildRelationOccupancy(layout) {
+  const occupied = new Map()
+  const mark = (id, side) => {
+    let set = occupied.get(id)
+    if (!set) {
+      set = new Set()
+      occupied.set(id, set)
+    }
+    set.add(side)
+  }
+  for (const node of layout?.nodes || []) {
+    const outward = node.side >= 0 ? 'right' : 'left'
+    const inward = node.side >= 0 ? 'left' : 'right'
+    if (node.parentId) {
+      // 父节点这一侧有分支线接出，本节点这一侧有父级连线接入。
+      mark(node.parentId, outward)
+      mark(node.id, inward)
+    }
+    if (node.depth > 0 && node.childCount && !node.collapsed) mark(node.id, outward)
+  }
+  return occupied
+}
+
+/**
+ * 关联线选边：优先朝向对方，但避开已有分支线占用的边，
+ * 让引出/指向位置分散到空闲边，减少与分支线重叠。
+ */
+function chooseRelationSide(node, other, occupied) {
+  const dx = other.x - node.x
+  const dy = other.y - node.y
+  const distance = Math.hypot(dx, dy) || 1
+  const preferred = relationSideBetween(node, other)
+  const blocked = occupied.get(node.id)
+  let best = preferred
+  let bestScore = Infinity
+  for (const side of RELATION_SIDE_LIST) {
+    const vector = RELATION_SIDE_VECTOR[side]
+    let score = -((vector.x * dx + vector.y * dy) / distance) * 6
+    if (side === preferred) score -= 1
+    // 上下边作为备选，优先保持水平引线。
+    if (side === 'top' || side === 'bottom') score += 8
+    if (blocked?.has(side)) score += 60
+    if (score < bestScore) {
+      bestScore = score
+      best = side
+    }
+  }
+  return best
 }
 
 function relationPortPoint(node, side, ratio) {
@@ -679,7 +728,7 @@ function relationPortPoint(node, side, ratio) {
  * 固定端口分配：关联线统一从“朝向对方的一侧”进出；同一节点同一侧内，
  * 按另一端的位置排序后均匀分配端口，汇聚到同一节点的形状与箭头保持一致。
  */
-function buildRelationPorts(relations, byId) {
+function buildRelationPorts(relations, byId, occupied) {
   const grouped = new Map()
   const addEntry = (node, side, entry) => {
     let sides = grouped.get(node.id)
@@ -699,8 +748,9 @@ function buildRelationPorts(relations, byId) {
     const from = byId?.get(relation.from)
     const to = byId?.get(relation.to)
     if (!from || !to || from.id === to.id) continue
-    const fromSide = relationSideBetween(from, to)
-    const toSide = RELATION_OPPOSITE_SIDE[fromSide]
+    const fromSide = chooseRelationSide(from, to, occupied)
+    // 两端各自避开被分支线占用的边；通常仍是一进一出，减少端点重叠。
+    const toSide = chooseRelationSide(to, from, occupied)
     prepared.push({ relation, from, to, fromSide, toSide })
     addEntry(from, fromSide, { relation, end: 'from', other: to })
     addEntry(to, toSide, { relation, end: 'to', other: from })
@@ -1348,7 +1398,7 @@ function computeRelationRoutes(list, layout) {
   const cacheKey = buildRelationCacheKey(list, layout)
   if (relationRoutesCache.key === cacheKey) return relationRoutesCache.routes
   const byId = layout.byId || new Map()
-  const prepared = buildRelationPorts(list, byId)
+  const prepared = buildRelationPorts(list, byId, buildRelationOccupancy(layout))
   const rects = layout.nodes.map((node) => expandNodeRect(node, RELATION_NODE_CLEARANCE))
   const rectOwners = layout.nodes.map((node) => node.id)
   const branchSegments = []

@@ -72,6 +72,9 @@ body {
   overscroll-behavior: none;
   user-select: none;
   -webkit-user-select: none;
+  /* 关闭 Android WebView 的字号自动放大，保证同一字号在各行显示一致。 */
+  text-size-adjust: 100%;
+  -webkit-text-size-adjust: 100%;
 }
 
 button {
@@ -3059,8 +3062,9 @@ kbd {
 }
 
 .outline-format {
-  position: static;
-  top: auto;
+  position: sticky;
+  top: 0;
+  z-index: 12;
   left: auto;
   transform: none;
   margin: 12px auto 0;
@@ -3071,6 +3075,39 @@ kbd {
   flex: 1;
   overflow-y: auto;
   padding: 14px 8px 80px;
+}
+
+/* 缩进/指引线横向占用达到半屏时：整块大纲横向滚动，内容保持单行，缩进与指引线不变 */
+.outline-list.outline-horizontal {
+  overflow-x: auto;
+  overflow-y: auto;
+  overscroll-behavior-x: contain;
+}
+
+.outline-list.outline-horizontal .outline-row {
+  width: max-content;
+  min-width: 100%;
+  padding-right: 16px;
+}
+
+.outline-list.outline-horizontal .outline-main,
+.outline-list.outline-horizontal .outline-title-line,
+.outline-list.outline-horizontal .outline-rich-wrap {
+  flex: 0 0 auto;
+  min-width: max-content;
+}
+
+.outline-list.outline-horizontal .outline-toggle {
+  margin-left: 10px;
+}
+
+.outline-list.outline-horizontal .outline-rich-editor,
+.outline-list.outline-horizontal .outline-line {
+  width: max-content;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  overflow-x: visible;
 }
 
 .outline-row {
