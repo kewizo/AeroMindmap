@@ -2,7 +2,7 @@ apply plugin: 'com.android.application'
 
 def releaseKeystorePath = System.getenv("AEROMINDMAP_KEYSTORE_PATH")
 // 版本号由 CI 注入（见 .github/workflows/android.yml 的 APP_VERSION），本地构建使用默认值。
-def appVersionName = System.getenv("AEROMINDMAP_VERSION_NAME") ?: "1.0.8"
+def appVersionName = System.getenv("AEROMINDMAP_VERSION_NAME") ?: "1.0.10"
 def appVersionCode = (System.getenv("AEROMINDMAP_VERSION_CODE") ?: "2").toInteger()
 
 android {
