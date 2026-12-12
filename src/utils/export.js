@@ -141,7 +141,7 @@ export function buildSvgMarkup(doc = state.doc) {
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
   )
   parts.push(
-    `<defs><marker id="relationArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#F59E0B"/></marker></defs>`
+    `<defs><marker id="relationArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#F59E0B"/></marker><marker id="branchArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="context-stroke"/></marker></defs>`
   )
   parts.push(`<rect width="${width}" height="${height}" fill="${background}"/>`)
   parts.push(
@@ -151,10 +151,19 @@ export function buildSvgMarkup(doc = state.doc) {
   )
 
   for (const edge of layout.edges) {
+    const dash = edge.line === 'dashed' ? '7 5' : edge.line === 'dotted' ? '2 4' : ''
+    const arrow =
+      edge.arrow === 'both'
+        ? ' marker-start="url(#branchArrow)" marker-end="url(#branchArrow)"'
+        : edge.arrow === 'end'
+          ? ' marker-end="url(#branchArrow)"'
+          : edge.arrow === 'start'
+            ? ' marker-start="url(#branchArrow)"'
+            : ''
     parts.push(
       `<path d="${edge.path}" fill="none" stroke="${edge.color}" stroke-width="${
         edge.depth === 1 ? 2.6 : 1.7
-      }" stroke-linecap="round" opacity="0.85"/>`
+      }"${dash ? ` stroke-dasharray="${dash}"` : ''}${arrow} stroke-linecap="round" opacity="0.85"/>`
     )
   }
 
@@ -308,8 +317,9 @@ async function renderToCanvas(scale = 3, doc = state.doc) {
     // iOS Safari 画布内存更紧：单边压到 4096、总像素约 1600 万，避免大图白屏或崩溃；
     // 其它平台沿用 8192 / 2400 万的上限。
     const iosWeb = isIOSWeb()
-    const maxSide = iosWeb ? 4096 : 8192
-    const maxPixels = iosWeb ? 16_000_000 : 24_000_000
+    // 最高 10x 导出时允许更大画布；iOS 内存更紧，仍用较低上限。
+    const maxSide = iosWeb ? 4096 : 12000
+    const maxPixels = iosWeb ? 16_000_000 : 40_000_000
     const ratio = Math.max(
       0.1,
       Math.min(

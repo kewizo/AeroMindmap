@@ -1,6 +1,12 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { computeLayout, NODE_PAD_X, NODE_PAD_Y, relationRoutes } from '../model/layout'
+import {
+  computeLayout,
+  measureRenderedWidth,
+  NODE_PAD_X,
+  NODE_PAD_Y,
+  relationRoutes,
+} from '../model/layout'
 import { htmlHasFormatting, parseRich, richToPlain } from '../model/rich'
 import FormatBar from './FormatBar.vue'
 import NodeEditorOverlay from './NodeEditorOverlay.vue'
@@ -51,6 +57,14 @@ import {
 } from '../store/mindmap'
 
 const wrap = ref(null)
+// 用于长行自动换行的可视宽度；随窗口/旋转更新以触发布局重算。
+const viewportWidth = ref(typeof window === 'undefined' ? 390 : window.innerWidth || 390)
+
+function syncViewportWidth() {
+  if (typeof window === 'undefined') return
+  const next = window.innerWidth || 390
+  if (next !== viewportWidth.value) viewportWidth.value = next
+}
 const svg = ref(null)
 const sceneRef = ref(null)
 const editorRef = ref(null)
@@ -128,6 +142,12 @@ const layout = computed(() =>
     primary: theme.value.primary,
     palette: theme.value.palette,
     collapsedIds: mapHidden,
+    wrapLines: settings.wrapLines !== false,
+    // 按画布可视宽度决定单行上限，导图整体不会被长文本撑得无限宽。
+    maxLineWidth: Math.max(
+      220,
+      Math.min(560, Math.round(viewportWidth.value * 0.8))
+    ),
   })
 )
 
@@ -421,17 +441,35 @@ function cellLines(node, row, col) {
     }
   }
   if (!result.length) result = [{ segments: [], width: 0 }]
+  result.forEach((line) => {
+    line.textWidth = cellLineTextWidth(line)
+  })
   cellRichCache.set(key, result)
   if (cellRichCache.size > 400) cellRichCache.clear()
   return result
 }
 
+function cellLineTextWidth(line) {
+  let total = 0
+  for (const segment of line.segments) {
+    total += measureRenderedWidth(
+      segment.text,
+      segment.fontSize || CELL_TEXT_FONT,
+      segment.bold ? 700 : 500,
+      0
+    )
+  }
+  return total
+}
+
 function cellLineX(node, col, align, line) {
   const width = node.table.colWidths[col] || 84
   const left = tableCellX(node, col) + 6
+  // 用真实文本宽度而不是字宽估算，退出编辑后单元格内也能正确居中/右对齐。
+  const textWidth = line.textWidth ?? cellLineTextWidth(line)
   if (align === 'left') return left
-  if (align === 'right') return left + width - 12 - line.width
-  return tableCellX(node, col) + width / 2 - line.width / 2
+  if (align === 'right') return left + width - 12 - textWidth
+  return tableCellX(node, col) + width / 2 - textWidth / 2
 }
 
 function tableCellTextX(node, col, align) {
@@ -927,12 +965,62 @@ function scheduleEditorLift() {
   })
 }
 
+// 编辑光标保持在屏幕安全区内：输入长内容或移动光标时，窗口跟随滚动而不是跑到屏幕外。
+let caretRaf = 0
+function currentCaretRect() {
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount) return null
+  const range = selection.getRangeAt(0)
+  const rect = range.getClientRects?.()[0] || range.getBoundingClientRect()
+  if (!rect || (!rect.width && !rect.height && !rect.top)) return null
+  return rect
+}
+
+function keepCaretVisible() {
+  caretRaf = 0
+  if (!state.editingId || !editingNode.value) return
+  if (!keyboardVisualInset() && !keyboardLayoutShrink()) return
+  if (transientView || viewTransient) return
+  const rect = currentCaretRect()
+  if (!rect) return
+  const viewport = window.visualViewport
+  const vvTop = viewport?.offsetTop || 0
+  const vvHeight = viewport?.height || window.innerHeight
+  const vvLeft = viewport?.offsetLeft || 0
+  const vvWidth = viewport?.width || window.innerWidth
+  const toolbar = document.querySelector('.bottom-toolbar')
+  const keyboardTop = vvTop + vvHeight
+  const safeTop = vvTop + 64
+  const safeBottom = Math.min(keyboardTop, toolbar?.getBoundingClientRect().top ?? keyboardTop) - 90
+  const safeLeft = vvLeft + 14
+  const safeRight = vvLeft + vvWidth - 14
+  let dx = 0
+  let dy = 0
+  if (rect.bottom > safeBottom) dy = safeBottom - rect.bottom
+  else if (rect.top < safeTop) dy = safeTop - rect.top
+  if (rect.right > safeRight) dx = safeRight - rect.right
+  else if (rect.left < safeLeft) dx = safeLeft - rect.left
+  if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return
+  view.x += Math.round(dx)
+  view.y += Math.round(dy)
+  // 记录到键盘让位量里，退出编辑/键盘收起时可以还原这部分位移。
+  keyboardShift += Math.round(dy)
+  paintScene(view)
+}
+
+function scheduleKeepCaret() {
+  if (caretRaf) return
+  caretRaf = requestAnimationFrame(keepCaretVisible)
+}
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
 
 function cardW(node) {
   if (state.editingId !== node.id) return node.w
+  // 自动换行时编辑器宽度必须与布局节点一致，内容才能在卡片内换行。
+  if (settings.wrapLines !== false) return node.w
   if (!editorAutoGrow.value) return node.w
   // 编辑内容宽度 + 左右内边距，保证文字不会压到卡片边缘。
   return Math.max(node.w, editorBox.value.w / (view.k || 1) + NODE_PAD_X * 2)
@@ -954,6 +1042,12 @@ function branchColor(node) {
 
 function edgeColor(edge) {
   return edge.color || 'var(--line-strong)'
+}
+
+function edgeDash(line) {
+  if (line === 'dashed') return '7 5'
+  if (line === 'dotted') return '2 4'
+  return null
 }
 
 function rectStyle(node) {
@@ -1851,6 +1945,8 @@ function onBackgroundPointerDown(event) {
   clearNodeLongPress()
   longPressConsumed = false
   const editing = !!state.editingId || !!cellEdit.value
+  // 编辑中拖动画布：阻止默认焦点转移，Android 才不会收起键盘、退出编辑。
+  if (editing) event.preventDefault?.()
   // 编辑态下先不退出：拖动视图保持编辑，只有空白处点击（未拖动）才退出。
   backgroundTap = editing
     ? { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
@@ -2258,7 +2354,9 @@ function restoreEditingFocus() {
     return
   }
   nextTick(() => {
-    nodeEditorRef.value?.focus?.()
+    const active = document.activeElement
+    // 光标本来就在编辑框内时不要重复 focus：Android 上会触发键盘重开、编辑栏闪一下。
+    if (!active || !active.closest?.('.node-editor-tiptap')) nodeEditorRef.value?.focus?.()
     suppressEditorBlur = false
     // 拖动/平移改变了节点位置，重新判断是否需要为键盘让位。
     scheduleEditorLift()
@@ -2302,6 +2400,7 @@ function isPlaceholderNode(node) {
 function onEditorInput() {
   editorAutoGrow.value = true
   captureEditorSelection()
+  scheduleKeepCaret()
   // 不在输入时用容器宽度覆盖测量值：容器宽度依赖编辑内容，覆盖后节点只能变大不能缩小。
   const empty = editorIsEmpty()
   editorEmpty.value = empty
@@ -2727,7 +2826,7 @@ watch(
     const id = historyFocus.id
     if (!id) return
     nextTick(() => {
-      const record = layout.value.byId.get(id)
+      const record = visibleRecordFor(id)
       if (!record) return
       // 撤销/重做后把受影响节点设为当前选中，选中态与相关浮层/工具栏随之刷新。
       select(id)
@@ -2736,20 +2835,61 @@ watch(
   }
 )
 
+/** 目标可能被折叠分支挡住；向上找到第一个可见节点，保证撤销后仍有居中反馈。 */
+function visibleRecordFor(id) {
+  let current = id
+  const guard = new Set()
+  while (current && !guard.has(current)) {
+    guard.add(current)
+    const record = layout.value.byId.get(current)
+    if (record) return record
+    current = findNode(current)?.parent?.id || null
+  }
+  return null
+}
+
+// 编辑中调整字间距/行间距或字号时，直接把最新排版写到编辑层，避免看起来没有马上生效。
+function syncEditorTypography() {
+  const node = editingNode.value
+  const el = editorEl.value
+  if (!node || !el) return
+  const content = el.querySelector('.ProseMirror')
+  if (!content) return
+  content.style.letterSpacing = `${node.letterSpacing * view.k}px`
+  content.style.lineHeight = `${Math.round(node.fontSize * node.lineSpacing) * view.k}px`
+}
+
+watch(
+  () => {
+    const node = editingNode.value
+    if (!node) return ''
+    return `${state.editingId}|${node.fontSize}|${node.letterSpacing}|${node.lineSpacing}|${view.k}`
+  },
+  () =>
+    nextTick(() => {
+      syncEditorTypography()
+      scheduleEditorLift()
+    })
+)
+
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('orientationchange', handleResizeFit)
   window.addEventListener('resize', scheduleEditorLift)
+  window.addEventListener('resize', syncViewportWidth)
+  window.addEventListener('orientationchange', syncViewportWidth)
   window.visualViewport?.addEventListener('resize', scheduleEditorLift)
   window.visualViewport?.addEventListener('scroll', scheduleEditorLift)
   window.addEventListener('pointermove', onGlobalPointerMove)
   window.addEventListener('pointerup', onGlobalPointerUp)
   window.addEventListener('pointercancel', onGlobalPointerUp)
+  document.addEventListener('selectionchange', scheduleKeepCaret)
   // 记录无键盘时的布局高度基准，供 adjustResize 型键盘判断使用。
   layoutViewportBaseline = window.innerHeight || 0
   // 全局撤销/重做前先把进行中的编辑合并成一条记录，避免撤销后又被补记一次。
   editorActions.commitEditing = commitEdit
   editorActions.keepEditing = keepEditingForToolbar
+  editorActions.applyNodeStyle = applyEditingNodeStyle
   paintScene(view)
   requestAnimationFrame(() => fitView())
 })
@@ -2757,16 +2897,21 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (editorActions.commitEditing === commitEdit) editorActions.commitEditing = null
   if (editorActions.keepEditing === keepEditingForToolbar) editorActions.keepEditing = null
+  if (editorActions.applyNodeStyle === applyEditingNodeStyle) editorActions.applyNodeStyle = null
   clearTimeout(toolbarBlurTimer)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('orientationchange', handleResizeFit)
   window.removeEventListener('resize', scheduleEditorLift)
+  window.removeEventListener('resize', syncViewportWidth)
+  window.removeEventListener('orientationchange', syncViewportWidth)
   window.visualViewport?.removeEventListener('resize', scheduleEditorLift)
   window.visualViewport?.removeEventListener('scroll', scheduleEditorLift)
   if (editorLiftRaf) cancelAnimationFrame(editorLiftRaf)
   window.removeEventListener('pointermove', onGlobalPointerMove)
   window.removeEventListener('pointerup', onGlobalPointerUp)
   window.removeEventListener('pointercancel', onGlobalPointerUp)
+  document.removeEventListener('selectionchange', scheduleKeepCaret)
+  if (caretRaf) cancelAnimationFrame(caretRaf)
   cancelLongPress()
   cancelViewAnimation()
   cancelTransientView()
@@ -2828,6 +2973,17 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
         >
           <path d="M0 0L10 5L0 10Z" fill="context-stroke" />
         </marker>
+        <marker
+          id="branchArrow"
+          viewBox="0 0 10 10"
+          refX="9"
+          refY="5"
+          markerWidth="6.5"
+          markerHeight="6.5"
+          orient="auto-start-reverse"
+        >
+          <path d="M0 0L10 5L0 10Z" fill="context-stroke" />
+        </marker>
       </defs>
 
       <rect class="canvas-bg" width="100%" height="100%" :fill="backgroundFill" />
@@ -2841,6 +2997,9 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           fill="none"
           :stroke="edgeColor(edge)"
           :stroke-width="edge.depth === 1 ? 2.6 : 1.7"
+          :stroke-dasharray="edgeDash(edge.line)"
+          :marker-end="edge.arrow === 'end' || edge.arrow === 'both' ? 'url(#branchArrow)' : null"
+          :marker-start="edge.arrow === 'start' || edge.arrow === 'both' ? 'url(#branchArrow)' : null"
           stroke-linecap="round"
           opacity="0.85"
         />
@@ -2949,6 +3108,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             <text
               v-for="(line, lineIndex) in block.lines"
               :key="`line-${blockIndex}-${lineIndex}`"
+              xml:space="preserve"
               :opacity="state.editingId === node.id ? 0 : 1"
               :x="textX(node, line)"
               :y="block.textOffsetY + (lineIndex - (block.lines.length - 1) / 2) * node.lineHeight"
@@ -3029,6 +3189,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                       (lineIndex - (cellLines(node, rowIndex, colIndex).length - 1) / 2) *
                         CELL_LINE_H
                     "
+                    xml:space="preserve"
                     text-anchor="start"
                     dominant-baseline="central"
                     :font-size="CELL_TEXT_FONT"

@@ -89,4 +89,5 @@ export default {
   删除行: 'Delete row',
   删除列: 'Delete column',
   调整行高: 'Resize row height',
+  调整列宽: 'Resize column width',
 }

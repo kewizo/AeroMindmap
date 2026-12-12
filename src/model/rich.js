@@ -46,12 +46,13 @@ function trimTrailingBreaks(html) {
   let result = String(html ?? '')
   let previous = ''
   // 浏览器 contenteditable 常在末尾留下占位 <br>/空块，删除换行后会变成多余空行。
+  // 注意只清理真正的空块：块内只有空格时是用户内容，必须保留。
   while (result !== previous) {
     previous = result
     result = result
       .replace(/[\r\n]+$/, '')
-      .replace(/<br\s*\/?>((?:\s*<\/(?:b|strong|i|em|u|span|div|p)>)*)\s*$/i, '$1')
-      .replace(/(?:<(?:div|p)>\s*(?:<br\s*\/?>)?\s*<\/(?:div|p)>\s*)+$/gi, '')
+      .replace(/<br\s*\/?>((?:\s*<\/(?:b|strong|i|em|u|span|div|p)>)*)$/i, '$1')
+      .replace(/(?:<(?:div|p)>(?:<br\s*\/?>)?<\/(?:div|p)>)+$/gi, '')
   }
   return result
 }

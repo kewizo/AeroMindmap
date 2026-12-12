@@ -102,7 +102,9 @@ input:focus {
   height: 100%;
   height: 100dvh;
   width: 100%;
-  overflow: hidden;
+  /* clip 同时阻止程序化滚动，避免键盘把整页顶栏/工具栏推走 */
+  overflow: clip;
+  transform: translateY(var(--app-offset, 0px));
   background: var(--canvas);
 }
 
@@ -397,6 +399,14 @@ body.node-dragging .mind-svg {
   white-space: pre;
 }
 
+/* 自动换行开启时，编辑态与只读布局一致：在卡片宽度内换行，同时保留空格。 */
+.app.wrap-lines .node-editor-tiptap .ProseMirror,
+.app.wrap-lines .node-editor-tiptap .ProseMirror p {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
 /* 节点内表格：列宽由 colgroup 固定，单元格随内容换行，样式与只读态对齐 */
 .node-editor-tiptap .ProseMirror table {
   margin: 8px auto 0;
@@ -434,7 +444,7 @@ body.node-dragging .mind-svg {
   padding: 0;
   min-height: 1.15em;
   line-height: 1.15;
-  white-space: normal;
+  white-space: pre-wrap;
   overflow-wrap: break-word;
   word-break: break-word;
 }
@@ -494,6 +504,33 @@ body.node-dragging .mind-svg {
 
 .node-row-handle:hover::after,
 .node-row-handle:active::after {
+  background: var(--primary);
+}
+
+/* 列宽拖拽句柄：贴在列分界线上，按住左右拖动即时改变 colgroup 宽度 */
+.node-col-handle {
+  position: absolute;
+  z-index: 11;
+  width: 8px;
+  border-radius: 4px;
+  cursor: ew-resize;
+  touch-action: none;
+  background: transparent;
+}
+
+.node-col-handle::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background: transparent;
+}
+
+.node-col-handle:hover::after,
+.node-col-handle:active::after {
   background: var(--primary);
 }
 
@@ -863,6 +900,88 @@ body.node-dragging .mind-svg {
   background: color-mix(in srgb, var(--danger) 18%, transparent);
 }
 
+/* 功能面板：表格参数两行两列，分支线与线宽等字段右对齐 */
+.adjust-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.adjust-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--track);
+}
+
+.adjust-cell-label {
+  flex: none;
+  font-size: 12.5px;
+  line-height: 1.2;
+  color: var(--ink-2);
+}
+
+.adjust-cell .stepper {
+  background: var(--surface);
+}
+
+.adjust-cell .stepper button {
+  width: 22px;
+  height: 22px;
+}
+
+.adjust-cell .stepper em {
+  min-width: 34px;
+  text-align: center;
+}
+
+.adjust-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.adjust-field + .adjust-field {
+  border-top: 1px solid var(--line);
+}
+
+.adjust-field-label {
+  flex: none;
+}
+
+.adjust-segmented {
+  flex: none;
+  width: 184px;
+}
+
+/* 箭头四个选项文字更长：固定上限宽度，窄屏时自动压缩，保证不换行 */
+.arrow-segmented {
+  flex: 0 1 280px;
+  width: 280px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.arrow-segmented button {
+  padding: 0 1px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.adjust-empty {
+  margin: 4px 0 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .tool-btn:active {
   transform: scale(0.96);
 }
@@ -1070,6 +1189,11 @@ body.node-dragging .mind-svg {
   margin-bottom: 8px;
 }
 
+/* 行内标签不能带下外边距：flex 居中时会把文字整体顶高，看起来没有垂直居中 */
+.doc-settings .setting-row .settings-label {
+  margin-bottom: 0;
+}
+
 .doc-settings .setting-row {
   padding: 7px 0;
 }
@@ -1229,9 +1353,11 @@ body.node-dragging .mind-svg {
   border-top: none;
 }
 
-/* 色彩模式单项：收紧行上下内边距，与其它设置项视觉高度保持一致 */
+/* 单行设置项（色彩模式、长内容自动换行）：收紧上下内边距并统一行高，
+   让单个栏目与其它设置栏目等高，开关在行内垂直居中 */
 .setting-row.color-mode-row {
   padding: 2px 0;
+  min-height: 42px;
 }
 
 .setting-row .row-text {
@@ -1554,28 +1680,70 @@ kbd {
   color: var(--muted);
 }
 
-.export-scale {
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
-  background: var(--track);
+.export-scale-picker {
+  position: relative;
   flex: none;
 }
 
-.export-scale-btn {
-  min-width: 34px;
-  height: 28px;
+.export-scale-trigger {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  min-width: 66px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.export-scale-trigger svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+
+.export-scale-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 41;
+  display: grid;
+  gap: 2px;
+  width: 116px;
+  padding: 6px;
+  background: var(--elevated);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 14px 32px -20px rgba(24, 35, 78, 0.4);
+}
+
+.export-scale-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 9px;
   border-radius: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ink-2);
 }
 
-.export-scale-btn.active {
-  background: var(--elevated);
+.export-scale-item.active {
+  background: var(--track);
   color: var(--primary);
-  box-shadow: var(--shadow-soft);
+}
+
+.export-scale-item em {
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+  color: var(--primary);
 }
 
 .export-badge {
@@ -1794,7 +1962,7 @@ kbd {
 .home-tools {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin-bottom: 16px;
 }
 
@@ -2665,6 +2833,73 @@ kbd {
   box-shadow: var(--shadow-soft);
 }
 
+/* 文件排序：单个按钮 + 弹层 */
+.sort-wrap {
+  position: relative;
+  flex: none;
+}
+
+.sort-btn {
+  display: grid;
+  place-items: center;
+  /* 只留图标：与右侧视图切换按钮同宽同高，不再被文字撑宽 */
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card-soft);
+  color: var(--ink-2);
+}
+
+.sort-btn svg {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  flex: none;
+}
+
+.sort-btn:hover svg {
+  color: var(--primary);
+}
+
+.sort-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 41;
+  display: grid;
+  gap: 2px;
+  width: 132px;
+  padding: 6px;
+  background: var(--elevated);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 14px 32px -20px rgba(24, 35, 78, 0.4);
+}
+
+.sort-menu button {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.sort-menu button.active {
+  background: var(--track);
+  color: var(--primary);
+}
+
+.sort-menu-sep {
+  display: block;
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--line);
+}
+
 /* 新建菜单 */
 .new-wrap {
   position: relative;
@@ -3057,8 +3292,44 @@ kbd {
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  overflow: hidden;
+  /* clip 阻止键盘弹出时浏览器通过 scrollIntoView 把整个大纲顶栏推走。 */
+  overflow: clip;
   background: var(--canvas);
+}
+
+/* 设置里的开关 */
+.switch {
+  position: relative;
+  flex: none;
+  width: 46px;
+  height: 27px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card-soft);
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.switch i {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgba(15, 18, 32, 0.24);
+  transition: transform 0.18s ease;
+}
+
+.switch.on {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.switch.on i {
+  transform: translateX(19px);
+  background: #fff;
 }
 
 .outline-format {
@@ -3333,7 +3604,8 @@ kbd {
 }
 
 .outline-rich-editor .inline-media-table td {
-  white-space: pre-line;
+  /* pre-wrap 同时保留空格/制表符并允许换行，与只读态 SVG 的 xml:space 表现一致。 */
+  white-space: pre-wrap;
   text-overflow: clip;
   cursor: text;
 }

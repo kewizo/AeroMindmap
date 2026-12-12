@@ -55,6 +55,10 @@ const rowHeightOverrides = new Map()
 const rowHandles = ref([])
 let rowDrag = null
 let rowDragFlushTimer = 0
+// 每条列分界线上的列宽拖拽句柄（相对编辑浮层定位）。
+const colHandles = ref([])
+let colDrag = null
+let colDragFlushTimer = 0
 
 function clampNumber(value, min, max) {
   return Math.min(max, Math.max(min, value))
@@ -524,6 +528,7 @@ function runTableCommand(command) {
   nextTick(() => {
     updateTableMenu()
     updateRowHandles()
+    updateColHandles()
   })
 }
 
@@ -537,6 +542,7 @@ function measureNow(user) {
   }
   const content = element.querySelector('.ProseMirror') || element
   updateRowHandles()
+  updateColHandles()
   // ProseMirror 默认 width:100%，直接量 offsetWidth 永远等于旧卡片宽度，删字后无法收缩。
   // 先临时切到 max-content 量出内容真实宽度，再还原量高度，确保增删文字/表格/行高都能双向自适应。
   const prevWidth = content.style.width
@@ -639,6 +645,171 @@ function onRowResizeEnd() {
   flushPayload()
   measureNow(true)
   updateRowHandles()
+  updateColHandles()
+}
+
+function tableElement() {
+  const rootEl = root.value
+  return rootEl ? rootEl.querySelector('.ProseMirror table') : null
+}
+
+function tableFirstRowCells() {
+  const table = tableElement()
+  if (!table) return []
+  return [...table.querySelectorAll('tr:first-child > td, tr:first-child > th')]
+}
+
+/** 当前列宽（节点坐标系）：优先读 colgroup，取不到时回退到首行单元格实测。 */
+function currentColWidths() {
+  const scale = viewScale || 1
+  const table = tableElement()
+  const cols = table ? [...table.querySelectorAll('colgroup > col')] : []
+  const cells = tableFirstRowCells()
+  if (cols.length) {
+    return cols.map((col, index) => {
+      const explicit = Number.parseFloat(col.style.width)
+      const measured = col.getBoundingClientRect?.().width || 0
+      const fallback = cells[index]?.getBoundingClientRect().width || 0
+      const width = Number.isFinite(explicit) && explicit > 0 ? explicit : measured || fallback
+      return Math.round(width / scale) || 36
+    })
+  }
+  return cells.map((cell) => Math.round(cell.getBoundingClientRect().width / scale) || 36)
+}
+
+/** 拖动过程中直接改 colgroup 宽度：ProseMirror 表格当场跟着变，不用退出编辑。 */
+function applyColWidths(widths) {
+  const table = tableElement()
+  if (!table) return
+  const scale = viewScale || 1
+  const cols = [...table.querySelectorAll('colgroup > col')]
+  if (!cols.length) return
+  let total = 0
+  widths.forEach((width, index) => {
+    total += width
+    if (cols[index]) cols[index].style.width = `${Math.round(width * scale)}px`
+  })
+  table.style.width = `${Math.round(total * scale)}px`
+}
+
+function updateColHandles() {
+  const rootEl = root.value
+  const table = tableElement()
+  if (!rootEl || !table) {
+    if (colHandles.value.length) colHandles.value = []
+    return
+  }
+  const rootRect = rootEl.getBoundingClientRect()
+  const tableRect = table.getBoundingClientRect()
+  const cells = tableFirstRowCells()
+  if (!tableRect.width || !cells.length) {
+    if (colHandles.value.length) colHandles.value = []
+    return
+  }
+  const handles = []
+  let acc = 0
+  cells.forEach((cell, index) => {
+    acc += cell.getBoundingClientRect().width
+    if (index >= cells.length - 1) return
+    handles.push({
+      index,
+      left: Math.round(tableRect.left - rootRect.left + acc) - 4,
+      top: Math.round(tableRect.top - rootRect.top),
+      height: Math.round(tableRect.height),
+    })
+  })
+  colHandles.value = handles
+}
+
+function startColResize(event, index) {
+  if (loading || colDrag) return
+  const widths = currentColWidths()
+  if (widths.length < index + 2) return
+  event.preventDefault()
+  event.stopPropagation()
+  colDrag = { index, startX: event.clientX, widths, current: widths }
+  window.addEventListener('pointermove', onColResizeMove)
+  window.addEventListener('pointerup', onColResizeEnd)
+  window.addEventListener('pointercancel', onColResizeEnd)
+}
+
+function onColResizeMove(event) {
+  const drag = colDrag
+  if (!drag) return
+  const scale = viewScale || 1
+  const delta = (event.clientX - drag.startX) / scale
+  const start = drag.widths[drag.index]
+  const next = clampNumber(Math.round(start + delta), 36, 320)
+  const rest = drag.widths[drag.index + 1]
+  const nextRest = clampNumber(Math.round(rest - (next - start)), 36, 320)
+  const widths = [...drag.widths]
+  widths[drag.index] = next
+  widths[drag.index + 1] = nextRest
+  drag.current = widths
+  applyColWidths(widths)
+  updateColHandles()
+  // 节流写回节点数据：卡片随列宽一起变化，整段拖拽最后只落一条全局记录。
+  if (colDragFlushTimer) return
+  colDragFlushTimer = setTimeout(() => {
+    colDragFlushTimer = 0
+    flushPayload()
+  }, 16)
+}
+
+function onColResizeEnd() {
+  if (!colDrag) return
+  const widths = colDrag.current || currentColWidths()
+  colDrag = null
+  window.removeEventListener('pointermove', onColResizeMove)
+  window.removeEventListener('pointerup', onColResizeEnd)
+  window.removeEventListener('pointercancel', onColResizeEnd)
+  clearTimeout(colDragFlushTimer)
+  colDragFlushTimer = 0
+  // 把最终列宽写回文档 colwidth，后续输入/重排不会退回旧宽度。
+  applyColumnWidthsToDoc(widths)
+  flushPayload()
+  measureNow(true)
+  updateRowHandles()
+  updateColHandles()
+}
+
+/** 把列宽写进表格节点的 colwidth 属性，保证拖拽结果在 ProseMirror 内持久有效。 */
+function applyColumnWidthsToDoc(widths) {
+  const editor = instance.value
+  if (!editor || !widths?.length) return
+  const { state } = editor
+  let tableNode = null
+  let tablePos = -1
+  state.doc.forEach((node, offset) => {
+    if (tablePos < 0 && node.type.name === 'table') {
+      tableNode = node
+      tablePos = offset
+    }
+  })
+  if (!tableNode) return
+  // 文档里的 colwidth 存的是按当前缩放换算后的像素值（与 buildTableHtml 一致）。
+  const scale = viewScale || 1
+  const tr = state.tr
+  let rowPos = tablePos + 1
+  tableNode.forEach((row) => {
+    let cellPos = rowPos + 1
+    let col = 0
+    row.forEach((cell) => {
+      const span = Math.max(1, Number(cell.attrs?.colspan) || 1)
+      const colwidth = []
+      for (let index = 0; index < span; index += 1) {
+        colwidth.push(Math.round((widths[col + index] || 36) * scale))
+      }
+      tr.setNodeMarkup(cellPos, undefined, { ...cell.attrs, colwidth })
+      cellPos += cell.nodeSize
+      col += span
+    })
+    rowPos += row.nodeSize
+  })
+  if (tr.docChanged) {
+    tr.setMeta('addToHistory', false)
+    editor.view.dispatch(tr)
+  }
 }
 
 function flushPayload() {
@@ -648,7 +819,17 @@ function flushPayload() {
   emit('update', lastPayload)
   updateFormatState()
   updateRowHandles()
+  updateColHandles()
   scheduleMeasure(true)
+}
+
+let tableFlushTimer = 0
+function scheduleTableFlush() {
+  if (tableFlushTimer) return
+  tableFlushTimer = setTimeout(() => {
+    tableFlushTimer = 0
+    flushPayload()
+  }, 60)
 }
 
 function applyParagraphFormat(editor, apply) {
@@ -719,6 +900,8 @@ function insertLineBreak() {
 
 const instance = useEditor({
   content: '<p></p>',
+  // 输入/粘贴/加载都完整保留行首行尾与连续空格、制表符，不做 HTML 空白折叠。
+  parseOptions: { preserveWhitespace: 'full' },
   extensions: [
     StarterKit.configure({
       history: { depth: 200 },
@@ -818,6 +1001,8 @@ const instance = useEditor({
     payloadSource = editor
     updateFormatState()
     updateTableMenu()
+    // 表格列宽拖拽等事务不一定触发 onUpdate；节流同步一次，让分界线移动即时反映到画布节点。
+    if (!loading && !composing && editor.isActive('table')) scheduleTableFlush()
   },
   onBlur() {
     if (loading) return
@@ -827,8 +1012,7 @@ const instance = useEditor({
   },
 })
 
-function clearHistory(editor) {
-  // 单实例跨节点复用；切换节点前清空编辑器历史，避免撤销窜到上一个节点。
+function clearHistory(editor) {  // 单实例跨节点复用；切换节点前清空编辑器历史，避免撤销窜到上一个节点。
   let guard = 0
   while (guard < 200 && editor.can().undo()) {
     editor.commands.undo()
@@ -856,9 +1040,11 @@ function load(options = {}) {
   rowDrag = null
   rowHandles.value = []
   clearHistory(editor)
+  // Tiptap 默认按 HTML 规则折叠空白，会把行首/行尾/连续空格吃掉；加载内容时必须完整保留。
   editor.commands.setContent(
     buildContent(paragraphs, highlightRanges, nodeStyle, table, viewScale),
-    false
+    false,
+    { preserveWhitespace: 'full' }
   )
   payloadSource = editor
   lastPayload = readPayload(editor)
@@ -870,6 +1056,7 @@ function load(options = {}) {
     measureNow(false)
     updateTableMenu()
     updateRowHandles()
+    updateColHandles()
   })
 }
 
@@ -881,6 +1068,10 @@ function unload() {
   clearTimeout(rowDragFlushTimer)
   rowDragFlushTimer = 0
   rowHandles.value = []
+  colDrag = null
+  clearTimeout(colDragFlushTimer)
+  colDragFlushTimer = 0
+  colHandles.value = []
   tableMenu.value = { ...tableMenu.value, visible: false }
   editorState.active = false
   instance.value?.commands.blur()
@@ -944,9 +1135,13 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(measureTimer)
   clearTimeout(rowDragFlushTimer)
+  clearTimeout(colDragFlushTimer)
   window.removeEventListener('pointermove', onRowResizeMove)
   window.removeEventListener('pointerup', onRowResizeEnd)
   window.removeEventListener('pointercancel', onRowResizeEnd)
+  window.removeEventListener('pointermove', onColResizeMove)
+  window.removeEventListener('pointerup', onColResizeEnd)
+  window.removeEventListener('pointercancel', onColResizeEnd)
   resetEditorState()
 })
 
@@ -967,6 +1162,15 @@ defineOptions({ name: 'NodeEditorOverlay' })
       :style="{ left: `${handle.left}px`, top: `${handle.top}px`, width: `${handle.width}px` }"
       :aria-label="t('调整行高')"
       @pointerdown.prevent.stop="startRowResize($event, handle.index)"
+    ></div>
+    <!-- 每条列分界线一个列宽拖拽句柄：拖动时直接改 ProseMirror 的 colgroup 宽度，表格当场跟着变。 -->
+    <div
+      v-for="handle in colHandles"
+      :key="`col-handle-${handle.index}`"
+      class="node-col-handle"
+      :style="{ left: `${handle.left}px`, top: `${handle.top}px`, height: `${handle.height}px` }"
+      :aria-label="t('调整列宽')"
+      @pointerdown.prevent.stop="startColResize($event, handle.index)"
     ></div>
     <div
       v-if="tableMenu.visible"

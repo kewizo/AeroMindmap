@@ -119,11 +119,34 @@ watch(query, () => exitSelection())
 
 const path = computed(() => folderPath(state.folderId))
 
+// 文件/文件夹排序：按最近编辑时间或名称，支持正序/倒序。
+function sortEntries(list) {
+  const byName = settings.sortBy === 'name'
+  const direction = settings.sortDir === 'asc' ? 1 : -1
+  return [...list].sort((a, b) => {
+    if (byName) {
+      const left = String(a.title || '').trim()
+      const right = String(b.title || '').trim()
+      const result = left.localeCompare(right, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' })
+      if (result) return result * direction
+      return ((a.updatedAt || 0) - (b.updatedAt || 0)) * -1
+    }
+    const result = (a.updatedAt || 0) - (b.updatedAt || 0)
+    if (result) return result * direction
+    return String(a.title || '').localeCompare(String(b.title || ''), 'zh-Hans-CN')
+  })
+}
+
+// 排序收成一个方形图标按钮：点开后在弹层里选依据与方向，避免挤占搜索框宽度。
+const sortOpen = ref(false)
+
 const filteredFolders = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   const { folders } = folderItems()
-  if (!keyword) return folders
-  return folders.filter((folder) => (folder.title || '').toLowerCase().includes(keyword))
+  const matched = keyword
+    ? folders.filter((folder) => (folder.title || '').toLowerCase().includes(keyword))
+    : folders
+  return sortEntries(matched)
 })
 
 function docText(doc) {
@@ -139,10 +162,12 @@ function docText(doc) {
 const filteredDocs = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   const { docs } = folderItems()
-  if (!keyword) return docs
-  return docs.filter(
-    (doc) => (doc.title || '').toLowerCase().includes(keyword) || docText(doc).includes(keyword)
-  )
+  const matched = keyword
+    ? docs.filter(
+        (doc) => (doc.title || '').toLowerCase().includes(keyword) || docText(doc).includes(keyword)
+      )
+    : docs
+  return sortEntries(matched)
 })
 
 const items = computed(() => [
@@ -1180,6 +1205,39 @@ defineExpose({ handleBack })
           <input v-model="query" type="search" :placeholder="t('搜索当前目录')" spellcheck="false" />
         </label>
         <span class="doc-count">{{ t('{folders} 文件夹 · {docs} 文件', { folders: totalFolders, docs: totalDocs }) }}</span>
+        <div class="sort-wrap">
+          <button
+            class="sort-btn"
+            :aria-expanded="sortOpen"
+            :aria-label="t('排序方式')"
+            :title="t('排序方式')"
+            @click="sortOpen = !sortOpen"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7h9M4 12h6M4 17h4M17 5v14M17 19l-3-3M17 19l3-3" />
+            </svg>
+          </button>
+          <div v-if="sortOpen" class="popover-mask" @click="sortOpen = false"></div>
+          <div v-if="sortOpen" class="sort-menu" role="menu" :aria-label="t('排序方式')">
+            <button
+              :class="{ active: settings.sortBy === 'updated' }"
+              @click="settings.sortBy = 'updated'"
+            >{{ t('最近编辑') }}</button>
+            <button
+              :class="{ active: settings.sortBy === 'name' }"
+              @click="settings.sortBy = 'name'"
+            >{{ t('文件名') }}</button>
+            <i class="sort-menu-sep"></i>
+            <button
+              :class="{ active: settings.sortDir === 'asc' }"
+              @click="settings.sortDir = 'asc'"
+            >{{ t('正序') }}</button>
+            <button
+              :class="{ active: settings.sortDir === 'desc' }"
+              @click="settings.sortDir = 'desc'"
+            >{{ t('倒序') }}</button>
+          </div>
+        </div>
         <div class="view-switch" role="group" :aria-label="t('视图切换')">
           <button :class="{ active: settings.homeView === 'grid' }" :title="t('图标视图')" :aria-label="t('图标视图')" @click="settings.homeView = 'grid'">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">

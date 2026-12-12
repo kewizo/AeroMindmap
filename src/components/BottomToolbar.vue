@@ -79,7 +79,16 @@ const highlighted = computed(() =>
 
 // 只有内容确实分成多行（存在 hardBreak / 多段）时才让换行按钮高亮。
 const hasLineBreak = computed(() => (selected.value?.paragraphs?.length || 0) > 1)
-const canAdjust = computed(() => !!selected.value?.image || !!selected.value?.table)
+const canAdjust = computed(() => !!selected.value)
+
+// 打开功能面板前先落定编辑会话：否则画布仍显示编辑层里的旧表格，
+// 面板里的行高/列宽调整要等退出编辑后才看得到。
+function openAdjust() {
+  if (!canAdjust.value) return
+  editorActions.commitEditing?.()
+  closeMore()
+  adjustOpen.value = true
+}
 
 function insertBreakIntoCell() {
   const el = document.querySelector('.cell-editor-input')
@@ -139,16 +148,27 @@ const lineSpacing = computed(() => {
   return Math.round(value * 10) / 10
 })
 
+// 编辑中改字间距/行间距：走编辑会话的实时样式，节点与编辑层立刻同步；
+// 非编辑态直接写节点样式并记一条历史。
+function applySpacing(patch) {
+  if (!selected.value) return
+  if (state.editingId === state.selectedId && editorActions.applyNodeStyle) {
+    editorActions.applyNodeStyle(patch)
+    return
+  }
+  updateNodeStyle(patch)
+}
+
 function stepLetter(delta) {
   if (!selected.value) return
   const next = Math.min(8, Math.max(-2, letterSpacing.value + delta))
-  updateNodeStyle({ letterSpacing: next })
+  applySpacing({ letterSpacing: next })
 }
 
 function stepLine(delta) {
   if (!selected.value) return
   const next = Math.round(Math.min(2.4, Math.max(1, lineSpacing.value + delta)) * 10) / 10
-  updateNodeStyle({ lineSpacing: next })
+  applySpacing({ lineSpacing: next })
 }
 
 function captureLiveSelection() {
@@ -302,17 +322,17 @@ function removeLink() {
       <div class="more-row">
         <span>{{ t('字间距') }}</span>
         <div class="stepper">
-          <button :disabled="!selected" :aria-label="t('减小字间距')" @click="stepLetter(-1)">−</button>
+          <button :disabled="!selected" :aria-label="t('减小字间距')" @pointerdown.prevent @click="stepLetter(-1)">−</button>
           <em>{{ letterSpacing }}</em>
-          <button :disabled="!selected" :aria-label="t('增大字间距')" @click="stepLetter(1)">+</button>
+          <button :disabled="!selected" :aria-label="t('增大字间距')" @pointerdown.prevent @click="stepLetter(1)">+</button>
         </div>
       </div>
       <div class="more-row">
         <span>{{ t('行间距') }}</span>
         <div class="stepper">
-          <button :disabled="!selected" :aria-label="t('减小行间距')" @click="stepLine(-0.1)">−</button>
+          <button :disabled="!selected" :aria-label="t('减小行间距')" @pointerdown.prevent @click="stepLine(-0.1)">−</button>
           <em>{{ lineSpacing.toFixed(1) }}</em>
-          <button :disabled="!selected" :aria-label="t('增大行间距')" @click="stepLine(0.1)">+</button>
+          <button :disabled="!selected" :aria-label="t('增大行间距')" @pointerdown.prevent @click="stepLine(0.1)">+</button>
         </div>
       </div>
       <div class="more-sep"></div>
@@ -428,10 +448,10 @@ function removeLink() {
       <button
         class="tool-btn tool-char-btn"
         :class="{ active: canAdjust }"
-        :title="t('调整图片或表格')"
-        :aria-label="t('调整图片或表格')"
+        :title="t('功能')"
+        :aria-label="t('功能')"
         :disabled="state.readOnly || !canAdjust"
-        @click="adjustOpen = true"
+        @click="openAdjust"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <rect x="4" y="4" width="6.6" height="6.6" rx="1.8" />

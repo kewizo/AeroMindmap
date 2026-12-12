@@ -7,6 +7,14 @@ export function uid(prefix = 'n') {
   return `${prefix}_${Date.now().toString(36)}_${counter.toString(36)}${Math.random().toString(36).slice(2, 6)}`
 }
 
+export function normalizeBranchLine(value) {
+  return value === 'dashed' || value === 'dotted' ? value : 'solid'
+}
+
+export function normalizeBranchArrow(value) {
+  return value === 'end' || value === 'start' || value === 'both' ? value : 'none'
+}
+
 export function createStyle() {
   return {
     fontSize: 0,
@@ -18,6 +26,9 @@ export function createStyle() {
     bg: '',
     letterSpacing: 0,
     lineSpacing: 0,
+    // 该节点与父级之间的分支线样式：实线/虚线/点线，以及箭头（无/指向子节点/指向父节点/双向）。
+    branchLine: 'solid',
+    branchArrow: 'none',
     highlightRanges: [],
   }
 }
@@ -96,10 +107,10 @@ export function paragraphsFromLegacy(node) {
     alignExplicit: isValidAlign(aligns[index]),
     html: richLines[index] || '',
   }))
-  // 旧渲染会丢弃末尾占位换行产生的空行，迁移时保持同样视觉。
+  // 旧渲染会丢弃末尾占位换行产生的空行，迁移时保持同样视觉；纯空格行是用户内容，保留。
   while (
     paragraphs.length > 1 &&
-    !paragraphs[paragraphs.length - 1].text.trim() &&
+    !paragraphs[paragraphs.length - 1].text &&
     !paragraphs[paragraphs.length - 1].html
   ) {
     paragraphs.pop()
@@ -257,6 +268,8 @@ export function normalizeNode(node) {
   if (!['left', 'center', 'right'].includes(node.style.align)) node.style.align = 'center'
   node.style.letterSpacing = Number(node.style.letterSpacing) || 0
   node.style.lineSpacing = Number(node.style.lineSpacing) || 0
+  node.style.branchLine = normalizeBranchLine(node.style.branchLine)
+  node.style.branchArrow = normalizeBranchArrow(node.style.branchArrow)
   if (typeof node.rich !== 'string') node.rich = ''
 
   const fallbackAlign = isValidAlign(node.style.align) ? node.style.align : 'center'

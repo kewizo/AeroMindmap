@@ -201,6 +201,11 @@ function measureRendered(text, size, weight, letterSpacing) {
   return width
 }
 
+// 供只读表格等场景按真实字体测量文本宽度，保证对齐位置与 SVG 渲染一致。
+export function measureRenderedWidth(text, size, weight = 500, letterSpacing = 0) {
+  return measureRendered(text, size, weight, letterSpacing)
+}
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
@@ -218,6 +223,12 @@ function resolveBase(node, depth) {
     bg: style.bg || '',
     letterSpacing: clamp(Number(style.letterSpacing) || 0, -2, 8),
     lineSpacing: clamp(Number(style.lineSpacing) || 1.42, 1, 2.6),
+    branchLine:
+      style.branchLine === 'dashed' || style.branchLine === 'dotted' ? style.branchLine : 'solid',
+    branchArrow:
+      style.branchArrow === 'end' || style.branchArrow === 'start' || style.branchArrow === 'both'
+        ? style.branchArrow
+        : 'none',
     highlightRanges: style.highlightRanges,
   }
 }
@@ -305,10 +316,10 @@ function wrapRuns(runs, maxWidth, size, letterSpacing = 0, highlightRanges = [],
 
   if (!lines.length) lines.push({ segments: [], width: 0 })
 
-  // 末尾由占位换行产生的空行不应参与排版，删除换行后要真正合并回一行。
+  // 末尾由占位换行产生的空行不应参与排版；但只包含空格的段落是用户内容，必须保留。
   while (lines.length > 1) {
     const last = lines[lines.length - 1]
-    if (last.segments.some((segment) => String(segment.text ?? '').trim())) break
+    if (last.segments.some((segment) => String(segment.text ?? '') !== '')) break
     lines.pop()
   }
 
@@ -1485,6 +1496,11 @@ export function computeLayout(root, options = {}) {
   // 文档设置里的节点间距增量；默认 0，保证旧文档布局与之前完全一致。
   const hGap = Math.max(-12, Math.min(48, Number(options.hGap) || 0))
   const vGap = Math.max(-12, Math.min(48, Number(options.vGap) || 0))
+  // 长行自动换行：开启后每行最多占 maxLineWidth，避免节点无限变宽。
+  const wrapLines = options.wrapLines !== false
+  const maxLineWidth = wrapLines
+    ? Math.max(180, Math.min(900, Number(options.maxLineWidth) || 340))
+    : Number.POSITIVE_INFINITY
 
   const nodes = []
   const byId = new Map()
@@ -1602,7 +1618,7 @@ export function computeLayout(root, options = {}) {
             )
         const paragraphLines = wrapRuns(
           runs,
-          Number.POSITIVE_INFINITY,
+          maxLineWidth,
           base.fontSize,
           base.letterSpacing,
           ranges,
@@ -1621,8 +1637,9 @@ export function computeLayout(root, options = {}) {
         lines.push(...paragraphLines)
         charCursor += text.length + 1
       }
+      // 只有完全空的文本块才跳过；纯空格是用户输入，要参与排版与渲染。
       const hasText = lines.some((line) =>
-        line.segments.some((segment) => String(segment.text || '').trim())
+        line.segments.some((segment) => String(segment.text ?? '') !== '')
       )
       if (!hasText) continue
       textWidth = Math.max(textWidth, ...lines.map((line) => line.width))
@@ -1750,6 +1767,8 @@ export function computeLayout(root, options = {}) {
       bg: size.base.bg,
       letterSpacing: size.base.letterSpacing,
       lineSpacing: size.base.lineSpacing,
+      branchLine: size.base.branchLine,
+      branchArrow: size.base.branchArrow,
       highlights: size.highlights,
       textOffsetY: size.textOffsetY,
       image: size.image,
@@ -2095,6 +2114,8 @@ export function computeLayout(root, options = {}) {
       color: record.color,
       branch: record.branch,
       depth: record.depth,
+      line: record.branchLine || 'solid',
+      arrow: record.branchArrow || 'none',
       path,
       samples: sampleSvgPath(path, 6),
     })

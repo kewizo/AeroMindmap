@@ -279,6 +279,49 @@ function focusEditorAtEnd() {
   selection.addRange(range)
 }
 
+// 记录/恢复编辑器内的字符偏移，外层刷新 DOM 时不再把光标重置到末尾。
+function captureCaret(el) {
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount || !el) return null
+  const range = selection.getRangeAt(0)
+  if (!el.contains(range.startContainer)) return null
+  const before = document.createRange()
+  before.selectNodeContents(el)
+  before.setEnd(range.startContainer, range.startOffset)
+  const start = before.toString().length
+  return { start, end: start + range.toString().length }
+}
+
+function pointAtOffset(el, offset) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let remaining = Math.max(0, offset)
+  let last = null
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    if (node.parentElement?.closest?.('[data-inline-media]')) continue
+    const length = node.nodeValue?.length || 0
+    if (remaining <= length) return { node, offset: remaining }
+    remaining -= length
+    last = node
+  }
+  return last ? { node: last, offset: last.nodeValue.length } : null
+}
+
+function restoreCaret(el, caret) {
+  if (!caret) return false
+  const start = pointAtOffset(el, caret.start)
+  if (!start) return false
+  const end = caret.end > caret.start ? pointAtOffset(el, caret.end) : start
+  const range = document.createRange()
+  range.setStart(start.node, start.offset)
+  range.setEnd((end || start).node, (end || start).offset)
+  const selection = window.getSelection()
+  if (!selection) return false
+  selection.removeAllRanges()
+  selection.addRange(range)
+  return true
+}
+
 function availableWidth() {
   const width = Number(wrapRef.value?.clientWidth) || 0
   return width > 0 ? width : 600
@@ -289,8 +332,14 @@ function refresh(force = false) {
   if (!el || composing) return
   if (!force && document.activeElement === el) return
   const hadFocus = document.activeElement === el
+  const caret = hadFocus ? captureCaret(el) : null
   el.innerHTML = buildHtml(currentModel(), availableWidth())
-  if (hadFocus) nextTick(focusEditorAtEnd)
+  if (hadFocus) {
+    nextTick(() => {
+      // 优先恢复到刷新前的位置；恢复失败才退回末尾，避免任何重排都让光标跳行。
+      if (!restoreCaret(el, caret)) focusEditorAtEnd()
+    })
+  }
   if (cell.value) nextTick(positionCell)
 }
 
@@ -326,7 +375,8 @@ function onBlur() {
   focused = false
   if (props.readonly || cell.value) return
   const model = currentModel()
-  if (!String(model.text || '').trim() && !model.image && !model.table) {
+  // 只有完全空内容才补占位名；纯空格是用户输入，不能被覆盖。
+  if (model.text === '' && !model.image && !model.table) {
     setNodeTextLive(model.id, '未命名主题')
   }
   nextTick(() => {
@@ -887,6 +937,8 @@ watch(
   () => `${props.node.text || ''}\u0000${props.node.rich || ''}`,
   () => {
     if (dragging || selfUpdate || composing) return
+    // 编辑中 DOM 就是内容源，不能再按 store 重建，否则光标会被重置到末尾。
+    if (document.activeElement === editorRef.value) return
     refresh(true)
   }
 )

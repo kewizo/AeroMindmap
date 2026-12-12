@@ -26,6 +26,28 @@ const pwaUpdateReady = ref(false)
 let swUpdateTimer = 0
 let backListener = null
 
+// 键盘弹出时 WebView 可能整体平移（adjustPan），用可视视口偏移抵消，保证顶栏/格式栏不被推走。
+function syncViewportOffset() {
+  if (typeof document === 'undefined') return
+  const viewport = window.visualViewport
+  const offset = Math.max(0, Math.round(viewport?.offsetTop || 0))
+  document.documentElement.style.setProperty('--app-offset', `${offset}px`)
+}
+
+function attachViewportOffset() {
+  window.visualViewport?.addEventListener('resize', syncViewportOffset)
+  window.visualViewport?.addEventListener('scroll', syncViewportOffset)
+  window.addEventListener('resize', syncViewportOffset)
+  syncViewportOffset()
+}
+
+function detachViewportOffset() {
+  window.visualViewport?.removeEventListener('resize', syncViewportOffset)
+  window.visualViewport?.removeEventListener('scroll', syncViewportOffset)
+  window.removeEventListener('resize', syncViewportOffset)
+  document.documentElement.style.removeProperty('--app-offset')
+}
+
 const systemDark = ref(false)
 const media = typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)') : null
 const onSchemeChange = (event) => {
@@ -135,6 +157,7 @@ function openUpdateDownload() {
 }
 
 onMounted(async () => {
+  attachViewportOffset()
   if (!isNativeRuntime()) setupWebRuntime()
   // 启动后静默检查新版本；失败/离线不提示。
   setTimeout(() => runUpdateCheck().catch(() => {}), 1500)
@@ -161,13 +184,18 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearInterval(swUpdateTimer)
+  detachViewportOffset()
   media?.removeEventListener?.('change', onSchemeChange)
   backListener?.remove?.()
 })
 </script>
 
 <template>
-  <div class="app" :style="themeVars">
+  <div
+    class="app"
+    :class="{ 'wrap-lines': settings.wrapLines !== false }"
+    :style="themeVars"
+  >
     <HomeView
       v-if="state.view === 'home'"
       ref="homeRef"

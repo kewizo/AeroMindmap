@@ -22,6 +22,8 @@ export const editorActions = {
   commitEditing: null,
   // 由画布注册：点击格式工具栏期间保持编辑会话与选区。
   keepEditing: null,
+  // 由画布注册：编辑中把节点级样式（字号、字间距、行间距）实时应用到编辑层。
+  applyNodeStyle: null,
   setFormat: null,
   toggleHighlight: null,
   lineBreak: null,
@@ -43,6 +45,7 @@ export function resetEditorState() {
   editorActions.redo = null
   editorActions.commitEditing = null
   editorActions.keepEditing = null
+  editorActions.applyNodeStyle = null
   editorActions.setFormat = null
   editorActions.toggleHighlight = null
   editorActions.lineBreak = null

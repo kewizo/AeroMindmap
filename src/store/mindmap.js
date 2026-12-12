@@ -10,6 +10,8 @@ import {
   createSampleDoc,
   DEFAULT_DOC_SETTINGS,
   isValidAlign,
+  normalizeBranchArrow,
+  normalizeBranchLine,
   normalizeDocument,
   normalizeFolder,
   normalizeHighlightRanges,
@@ -110,6 +112,10 @@ export const DEFAULT_SETTINGS = {
   theme: '靛蓝',
   homeView: 'grid',
   language: 'system',
+  // 导图长行按画布宽度自动换行；文件列表默认按最近编辑倒序。
+  wrapLines: true,
+  sortBy: 'updated',
+  sortDir: 'desc',
 }
 
 export const state = reactive({
@@ -192,6 +198,9 @@ export async function initStore() {
     theme: saved.theme || DEFAULT_SETTINGS.theme,
     homeView: saved.homeView || DEFAULT_SETTINGS.homeView,
     language: saved.language || DEFAULT_SETTINGS.language,
+    wrapLines: saved.wrapLines !== false,
+    sortBy: saved.sortBy === 'name' ? 'name' : 'updated',
+    sortDir: saved.sortDir === 'asc' ? 'asc' : 'desc',
   })
 
   const legacyDocSettings = {}
@@ -990,7 +999,8 @@ export function setText(id, text) {
   }
   const raw = String(text ?? '')
   const empty = !raw.trim()
-  const value = raw.trim() || '未命名主题'
+  // 只有完全空字符串才回退占位；纯空格是用户输入，原样保存。
+  const value = raw === '' ? '未命名主题' : raw
   const dropMedia = empty && !!(hit.node.image || hit.node.table)
   const list = buildParagraphList(hit.node, value.split('\n'))
   const nextText = paragraphsToText(list)
@@ -1018,8 +1028,8 @@ export function setRich(id, html) {
   let plainLines = htmlLines.map((line) => richToPlain(line))
   let plain = plainLines.join('\n').replace(/[\r\n]+$/, '')
   const hasMedia = !!(hit.node.image || hit.node.table)
-  // 有媒体时允许文字为空，清空文字不应顺带删除媒体。
-  if (!plain.trim()) {
+  // 有媒体时允许文字为空，清空文字不应顺带删除媒体；纯空格内容保持原样。
+  if (!plain) {
     plain = hasMedia ? '' : '未命名主题'
     plainLines = [plain]
   }
@@ -1237,6 +1247,22 @@ export function updateNodeStyle(patch, id = state.selectedId) {
   if (!hit) return
   commit(() => {
     hit.node.style = { ...hit.node.style, ...patch }
+  }, id)
+}
+
+/** 分支线样式挂在子节点上（父级 → 本节点的连线），根节点没有分支线。 */
+export function updateNodeBranchStyle(patch, id = state.selectedId) {
+  const hit = findNode(id)
+  if (!hit?.parent || !patch) return
+  const current = hit.node.style || {}
+  const line = patch.line === undefined ? undefined : normalizeBranchLine(patch.line)
+  const arrow = patch.arrow === undefined ? undefined : normalizeBranchArrow(patch.arrow)
+  if (line === (current.branchLine || 'solid') && arrow === (current.branchArrow || 'none')) return
+  commit(() => {
+    const style = { ...hit.node.style }
+    if (line !== undefined) style.branchLine = line
+    if (arrow !== undefined) style.branchArrow = arrow
+    hit.node.style = style
   }, id)
 }
 
@@ -1607,6 +1633,32 @@ function applyHistoryFocus(focusId) {
   historyFocus.tick += 1
 }
 
+// 记录整棵树的节点 id 与父节点关系，用于比较撤销/重做前后的结构差异。
+function collectTree(root, ids = new Set(), parents = new Map(), parentId = null) {
+  if (!root) return { ids, parents }
+  ids.add(root.id)
+  parents.set(root.id, parentId)
+  for (const child of root.children || []) collectTree(child, ids, parents, root.id)
+  return { ids, parents }
+}
+
+/**
+ * 结构变化（删除/恢复节点）时，撤销/重做应居中到受影响节点的上一级：
+ * 恢复出新节点就取它的父节点，节点被移除就取被移除节点的父节点。
+ */
+function structuralParentFocus(beforeDoc, nextDoc) {
+  if (!beforeDoc || !nextDoc) return null
+  const next = collectTree(nextDoc.root)
+  const before = collectTree(beforeDoc.root)
+  for (const id of next.ids) {
+    if (!before.ids.has(id)) return next.parents.get(id) || null
+  }
+  for (const id of before.ids) {
+    if (!next.ids.has(id)) return before.parents.get(id) || null
+  }
+  return null
+}
+
 export function undo() {
   // 编辑进行中的字符级撤销优先交给编辑器自己处理。
   if (state.editingId) {
@@ -1619,11 +1671,13 @@ export function undo() {
   const base = entry?.snapshot || entry
   if (!base) return
   const focusId = entry?.focusId || state.selectedId
+  const beforeDoc = JSON.parse(snapshot())
+  const nextDoc = JSON.parse(base)
   state.future.push({ snapshot: snapshot(), focusId: focusId || null })
-  replaceDoc(JSON.parse(base))
+  replaceDoc(nextDoc)
   state.editingId = null
   ensureSelection()
-  applyHistoryFocus(focusId)
+  applyHistoryFocus(structuralParentFocus(beforeDoc, nextDoc) || focusId)
 }
 
 export function redo() {
@@ -1636,11 +1690,13 @@ export function redo() {
   const base = entry?.snapshot || entry
   if (!base) return
   const focusId = entry?.focusId || state.selectedId
+  const beforeDoc = JSON.parse(snapshot())
+  const nextDoc = JSON.parse(base)
   state.history.push({ snapshot: snapshot(), focusId: focusId || null })
-  replaceDoc(JSON.parse(base))
+  replaceDoc(nextDoc)
   state.editingId = null
   ensureSelection()
-  applyHistoryFocus(focusId)
+  applyHistoryFocus(structuralParentFocus(beforeDoc, nextDoc) || focusId)
 }
 
 export function resetDocument() {

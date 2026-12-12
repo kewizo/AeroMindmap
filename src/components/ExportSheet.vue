@@ -1,15 +1,40 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { t } from '../i18n'
+import { state } from '../store/mindmap'
 import { exportMarkdown, exportPdf, exportPng, exportTxt, exportXmind } from '../utils/export'
 
 const emit = defineEmits(['close'])
 const busy = ref('')
 const status = ref('')
 const isError = ref(false)
-const pngScale = ref(3)
+const pngScale = ref(0)
+// 清晰度收成一个按钮：点开弹层再选倍率，避免一排放 10 个按钮。
+const scaleOpen = ref(false)
 
-const scales = [1, 2, 3, 4]
+const scales = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+// 节点越多，导出所需的像素密度越高；给出推荐倍率并作为默认值。
+const nodeCount = computed(() => {
+  let total = 0
+  const walk = (node) => {
+    total += 1
+    for (const child of node?.children || []) walk(child)
+  }
+  if (state.doc?.root) walk(state.doc.root)
+  return total
+})
+
+const recommendedScale = computed(() => {
+  const count = nodeCount.value
+  if (count > 320) return 10
+  if (count > 180) return 8
+  if (count > 90) return 6
+  if (count > 40) return 4
+  return 3
+})
+
+const effectiveScale = computed(() => pngScale.value || recommendedScale.value)
 
 const formats = computed(() => [
   {
@@ -45,7 +70,7 @@ const formats = computed(() => [
 ])
 
 const STATUS = {
-  png: () => t('PNG 已导出（{scale}x）', { scale: pngScale.value }),
+  png: () => t('PNG 已导出（{scale}x）', { scale: effectiveScale.value }),
   pdf: () => t('PDF 已导出（矢量）'),
   xmind: () => t('XMind 已导出'),
   md: () => t('Markdown 已导出'),
@@ -58,7 +83,7 @@ async function run(kind) {
   status.value = ''
   isError.value = false
   try {
-    if (kind === 'png') await exportPng(pngScale.value)
+    if (kind === 'png') await exportPng(effectiveScale.value)
     else if (kind === 'pdf') await exportPdf()
     else if (kind === 'xmind') await exportXmind()
     else if (kind === 'md') await exportMarkdown()
@@ -91,18 +116,33 @@ async function run(kind) {
           <div class="export-option-row">
             <div class="export-option-label">
               <span>{{ t('PNG 清晰度') }}</span>
-              <small>{{ t('按倍率重新绘制，不是放大旧图') }}</small>
+              <small>{{ t('当前 {count} 个节点，推荐 {scale}x 清晰度', { count: nodeCount, scale: recommendedScale }) }}</small>
             </div>
-            <div class="export-scale" role="group" :aria-label="t('PNG 清晰度')">
+            <div class="export-scale-picker">
               <button
-                v-for="scale in scales"
-                :key="scale"
-                class="export-scale-btn"
-                :class="{ active: pngScale === scale }"
-                @click="pngScale = scale"
+                class="export-scale-trigger"
+                :aria-expanded="scaleOpen"
+                :aria-label="t('PNG 清晰度')"
+                @click="scaleOpen = !scaleOpen"
               >
-                {{ scale }}x
+                <span>{{ effectiveScale }}x</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M6 9.5l6 6 6-6" />
+                </svg>
               </button>
+              <div v-if="scaleOpen" class="popover-mask" @click="scaleOpen = false"></div>
+              <div v-if="scaleOpen" class="export-scale-menu" role="menu" :aria-label="t('PNG 清晰度')">
+                <button
+                  v-for="scale in scales"
+                  :key="scale"
+                  class="export-scale-item"
+                  :class="{ active: effectiveScale === scale }"
+                  @click="pngScale = scale; scaleOpen = false"
+                >
+                  <span>{{ scale }}x</span>
+                  <em v-if="scale === recommendedScale">{{ t('推荐') }}</em>
+                </button>
+              </div>
             </div>
           </div>
           <div class="export-option-row">

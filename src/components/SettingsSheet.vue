@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import LayoutPreview from './LayoutPreview.vue'
 import { LAYOUT_OPTIONS } from '../model/layoutPresets'
 import { t } from '../i18n'
-import { getDocumentVersions, restoreDocumentVersion, state } from '../store/mindmap'
+import { getDocumentVersions, restoreDocumentVersion, settings, state } from '../store/mindmap'
 
 const emit = defineEmits(['close', 'export'])
 
@@ -145,6 +145,22 @@ const colorModeOptions = computed(() => [
               <span class="layout-preview" aria-hidden="true">
                 <LayoutPreview edge :value="option.value" />
               </span>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="setting-row color-mode-row">
+            <div class="settings-label color-mode-label">{{ t('长内容自动换行') }}</div>
+            <button
+              class="switch"
+              :class="{ on: settings.wrapLines !== false }"
+              role="switch"
+              :aria-checked="settings.wrapLines !== false"
+              :aria-label="t('长内容自动换行')"
+              @click="settings.wrapLines = settings.wrapLines === false"
+            >
+              <i></i>
             </button>
           </div>
         </div>

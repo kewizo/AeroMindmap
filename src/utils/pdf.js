@@ -56,12 +56,6 @@ function tableCellY(node, row) {
   return y
 }
 
-function tableCellLabel(node, row, col) {
-  const text = String(node.table.cells?.[row]?.[col] ?? '')
-  const max = Math.max(3, Math.floor((node.table.colWidths[col] - 8) / 7))
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text
-}
-
 function fmt(value) {
   return Number(value).toFixed(2)
 }
@@ -127,14 +121,47 @@ function toUtf16Hex(text) {
   return hex.toUpperCase()
 }
 
-let measureCanvas = null
+const CJK_PATTERN = /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFF60\uFFE0-\uFFE6]/
 
-function measureText(text, size, weight = 500) {
-  if (typeof document === 'undefined') return String(text || '').length * size * 0.6
-  if (!measureCanvas) measureCanvas = document.createElement('canvas')
-  const context = measureCanvas.getContext('2d')
-  context.font = `${weight} ${size}px ${FONT_STACK}`
-  return context.measureText(String(text || '')).width
+// 内置字体没有上/下标字形，按普通字符缩小并升降绘制，保证角标能显示且位置正确。
+const SUPERSCRIPT_MAP = {
+  '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+  '⁺': '+', '⁻': '-', '⁼': '=', '⁽': '(', '⁾': ')', 'ⁿ': 'n', 'ⁱ': 'i',
+}
+const SUBSCRIPT_MAP = {
+  '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4', '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9',
+  '₊': '+', '₋': '-', '₌': '=', '₍': '(', '₎': ')',
+}
+
+/**
+ * 估算内置宋体在 PDF 里的排版宽度：中文按 1em、西文按 0.52em。
+ * 用它给每段文字设置水平缩放，让段落宽度与画布测量值一致，避免字距差异和文字超出节点。
+ */
+function estimatePdfWidth(text, size, letterSpacing = 0) {
+  const chars = Array.from(String(text ?? ''))
+  let width = 0
+  for (const char of chars) width += CJK_PATTERN.test(char) ? size : size * 0.52
+  return width + letterSpacing * chars.length
+}
+
+function wrapPdfText(text, size, maxWidth) {
+  const lines = []
+  for (const paragraph of String(text ?? '').split('\n')) {
+    let current = ''
+    let width = 0
+    for (const char of Array.from(paragraph)) {
+      const charWidth = CJK_PATTERN.test(char) ? size : size * 0.52
+      if (current && width + charWidth > maxWidth) {
+        lines.push(current)
+        current = ''
+        width = 0
+      }
+      current += char
+      width += charWidth
+    }
+    lines.push(current)
+  }
+  return lines.length ? lines : ['']
 }
 
 function loadImage(src) {
@@ -324,11 +351,52 @@ export async function buildVectorPdfBase64(doc = state.doc) {
     return parsed
   }
 
+  // 分支线箭头：与画布一致，按线段末/首端方向画实心三角。
+  const drawArrowHead = (tip, direction, color, size = 7) => {
+    if (!tip || !direction) return
+    const length = Math.hypot(direction.x, direction.y) || 1
+    const dx = direction.x / length
+    const dy = direction.y / length
+    const base = { x: tip.x - dx * size, y: tip.y - dy * size }
+    const half = size * 0.45
+    const points = [
+      tip,
+      { x: base.x + dy * half, y: base.y - dx * half },
+      { x: base.x - dy * half, y: base.y + dx * half },
+    ]
+    content.push('q')
+    fill(color)
+    content.push(
+      `${fmt(projectX(points[0].x))} ${fmt(projectY(points[0].y))} m ${fmt(
+        projectX(points[1].x)
+      )} ${fmt(projectY(points[1].y))} l ${fmt(projectX(points[2].x))} ${fmt(
+        projectY(points[2].y)
+      )} l h f`
+    )
+    content.push('Q')
+  }
+
   for (const edge of layout.edges) {
-    drawPath(edge.path, {
-      stroke: edge.color || theme.primary,
+    const color = edge.color || theme.primary
+    const parsed = drawPath(edge.path, {
+      stroke: color,
       width: edge.depth === 1 ? 2.6 : 1.7,
+      ...(edge.line === 'dashed'
+        ? { dash: [7, 5] }
+        : edge.line === 'dotted'
+          ? { dash: [2, 4] }
+          : {}),
     })
+    if (edge.arrow && edge.arrow !== 'none') {
+      if (edge.arrow === 'end' || edge.arrow === 'both') {
+        drawArrowHead(parsed?.end, parsed?.direction, color)
+      }
+      if ((edge.arrow === 'start' || edge.arrow === 'both') && edge.samples?.length > 1) {
+        const start = edge.samples[0]
+        const next = edge.samples[1]
+        drawArrowHead(start, { x: start.x - next.x, y: start.y - next.y }, color)
+      }
+    }
   }
 
   if (layout.spine) {
@@ -409,6 +477,25 @@ export async function buildVectorPdfBase64(doc = state.doc) {
 
   const drawTextRun = (x, y, text, options) => {
     if (!text) return
+    const raw = String(text)
+    if (SUPERSCRIPT_MAP[raw] || SUBSCRIPT_MAP[raw] || /[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]/.test(raw)) {
+      // 含角标：逐字符绘制，按原总宽均分位置，避免后续文字错位。
+      const chars = Array.from(raw)
+      const unit = options.width ? options.width / chars.length : 0
+      chars.forEach((char, index) => {
+        const sup = SUPERSCRIPT_MAP[char]
+        const sub = SUBSCRIPT_MAP[char]
+        const mapped = sup || sub || char
+        const scaleSize = sup || sub ? 0.66 : 1
+        const raise = sup ? options.size * 0.36 : sub ? -options.size * 0.14 : 0
+        drawTextRun(x + unit * index, y - raise, mapped, {
+          ...options,
+          size: options.size * scaleSize,
+          width: unit || estimatePdfWidth(mapped, options.size * scaleSize),
+        })
+      })
+      return
+    }
     content.push('BT')
     content.push(`/F1 ${fmt(options.size * scale)} Tf`)
     content.push(`${fmt((options.letterSpacing || 0) * scale)} Tc`)
@@ -419,12 +506,20 @@ export async function buildVectorPdfBase64(doc = state.doc) {
         projectY(y + options.size * 0.36)
       )} Tm`
     )
+    // 内置宋体与画布字体度量不同：按目标宽度水平缩放，保证字距与后续分段位置跟画布一致。
+    const targetWidth = Number(options.width) || 0
+    const pdfWidth = estimatePdfWidth(text, options.size * scale, (options.letterSpacing || 0) * scale)
+    if (targetWidth > 0 && pdfWidth > 0) {
+      const horizontal = Math.max(40, Math.min(220, (targetWidth * scale * 100) / pdfWidth))
+      content.push(`${fmt(horizontal)} Tz`)
+    }
     if (options.bold) {
       stroke(options.color)
-      content.push(`2 Tr ${fmt(0.28)} w`)
+      content.push(`2 Tr ${fmt(Math.max(0.2, options.size * scale * 0.035))} w`)
     }
     content.push(`<${toUtf16Hex(text)}> Tj`)
     if (options.bold) content.push('0 Tr')
+    content.push('100 Tz')
     content.push('ET')
     if (options.underline) {
       content.push('q')
@@ -553,14 +648,35 @@ export async function buildVectorPdfBase64(doc = state.doc) {
             )} re S`
           )
           content.push('Q')
-          const label = tableCellLabel(node, row, col)
-          const width = measureText(label, 11, 500)
-          drawTextRun(
-            x + node.table.colWidths[col] / 2 - width / 2,
-            y + node.table.rowHeights[row] / 2,
-            label,
-            { size: 11, color: theme.text, bold: false, italic: false, width }
-          )
+          const cellText = String(node.table.cells?.[row]?.[col] ?? '')
+          const cellWidth = node.table.colWidths[col]
+          const cellHeight = node.table.rowHeights[row]
+          const cellSize = 11
+          const pad = 6
+          const maxLines = Math.max(1, Math.floor((cellHeight - 4) / 14))
+          const wrapped = wrapPdfText(cellText, cellSize, cellWidth - pad * 2).slice(0, maxLines)
+          const alignValue = node.table.aligns?.[row]?.[col]
+          const cellAlign =
+            alignValue === 'left' || alignValue === 'right' ? alignValue : 'center'
+          wrapped.forEach((line, lineIndex) => {
+            if (!line) return
+            const lineWidth = estimatePdfWidth(line, cellSize)
+            const lineX =
+              cellAlign === 'left'
+                ? x + pad
+                : cellAlign === 'right'
+                  ? x + cellWidth - pad - lineWidth
+                  : x + cellWidth / 2 - lineWidth / 2
+            const lineY =
+              y + cellHeight / 2 + (lineIndex - (wrapped.length - 1) / 2) * 14
+            drawTextRun(lineX, lineY, line, {
+              size: cellSize,
+              color: theme.text,
+              bold: false,
+              italic: false,
+              width: lineWidth,
+            })
+          })
         }
       }
     }
