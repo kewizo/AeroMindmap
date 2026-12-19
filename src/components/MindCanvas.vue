@@ -7,11 +7,12 @@ import {
   NODE_PAD_Y,
   relationRoutes,
 } from '../model/layout'
-import { htmlHasFormatting, parseRich, richToPlain } from '../model/rich'
+import { htmlHasFormatting, richToPlain } from '../model/rich'
 import FormatBar from './FormatBar.vue'
 import NodeEditorOverlay from './NodeEditorOverlay.vue'
 import { editorActions, editorState } from '../editor/bridge'
 import { t } from '../i18n'
+import { readKeyboardInset, readVisibleBottom } from '../utils/viewport'
 import {
   addChild,
   addRelation,
@@ -109,6 +110,8 @@ let viewAnimation = 0
 let viewAnimationDone = null
 // 双指手势的统一起点快照：进入捏合时用来还原被首指误选中的节点。
 let gestureSelection = null
+// 手势开始前是否处于编辑态：编辑中拖动/缩放不 commit、不 blur，手势结束恢复焦点。
+let gestureEditing = false
 let pinched = false
 let tapCenterTimer = null
 let lastTap = { id: null, at: 0 }
@@ -349,104 +352,11 @@ function cellAlignOf(node, row, col) {
 }
 
 const CELL_TEXT_FONT = 11
-const cellRichCache = new Map()
 
+// 单元格排版统一由布局阶段产出（cellGeom），画布不再自行估算，避免与导出结果不一致。
 function cellLines(node, row, col) {
-  const table = node.table
-  const width = table.colWidths[col] || 84
-  const height = table.rowHeights[row] || 30
-  const plain = String(table.cells?.[row]?.[col] ?? '')
-  const html = table.cellHtml?.[row]?.[col] || ''
-  const key = `${width}|${height}|${html}|${plain}`
-  const cached = cellRichCache.get(key)
-  if (cached) return cached
-  const maxLines = Math.max(1, Math.floor((height - 4) / CELL_LINE_H))
-  const maxWidth = Math.max(1, width - 8)
-  const runs = html
-    ? parseRich(html)
-    : plain
-      ? [
-          {
-            text: plain,
-            bold: false,
-            italic: false,
-            underline: false,
-            color: '',
-            fontSize: '',
-            highlight: false,
-          },
-        ]
-      : []
-  const lines = []
-  let current = { segments: [], width: 0 }
-  const pushLine = () => {
-    lines.push(current)
-    current = { segments: [], width: 0 }
-  }
-  for (const run of runs) {
-    const size = Number.parseFloat(run.fontSize) || CELL_TEXT_FONT
-    const charWidth = Math.max(2, size * 0.62)
-    for (const ch of Array.from(run.text || '')) {
-      if (ch === '\n') {
-        pushLine()
-        continue
-      }
-      if (current.width > 0 && current.width + charWidth > maxWidth) pushLine()
-      const last = current.segments[current.segments.length - 1]
-      if (
-        last &&
-        last.bold === !!run.bold &&
-        last.italic === !!run.italic &&
-        last.underline === !!run.underline &&
-        last.color === (run.color || '') &&
-        last.fontSize === size &&
-        last.highlight === !!run.highlight
-      ) {
-        last.text += ch
-        last.width += charWidth
-      } else {
-        current.segments.push({
-          text: ch,
-          bold: !!run.bold,
-          italic: !!run.italic,
-          underline: !!run.underline,
-          color: run.color || '',
-          fontSize: size,
-          highlight: !!run.highlight,
-          x: current.width,
-          width: charWidth,
-        })
-      }
-      current.width += charWidth
-    }
-  }
-  if (current.width > 0 || !lines.length) pushLine()
-  let result = lines
-  if (result.length > maxLines) {
-    result = result.slice(0, maxLines)
-    const last = result[result.length - 1]
-    if (last) {
-      last.segments.push({
-        text: '…',
-        bold: false,
-        italic: false,
-        underline: false,
-        color: '',
-        fontSize: CELL_TEXT_FONT,
-        highlight: false,
-        x: last.width,
-        width: CELL_TEXT_FONT * 0.62,
-      })
-      last.width += CELL_TEXT_FONT * 0.62
-    }
-  }
-  if (!result.length) result = [{ segments: [], width: 0 }]
-  result.forEach((line) => {
-    line.textWidth = cellLineTextWidth(line)
-  })
-  cellRichCache.set(key, result)
-  if (cellRichCache.size > 400) cellRichCache.clear()
-  return result
+  const lines = node.table?.cellGeom?.[row]?.[col]?.lines
+  return lines?.length ? lines : [{ segments: [], width: 0 }]
 }
 
 function cellLineTextWidth(line) {
@@ -895,14 +805,9 @@ const editorStyle = computed(() => {
 /* ------------------------------ 键盘避让 ------------------------------ */
 
 // iOS / Android Chrome 只缩 visualViewport；Capacitor WebView（adjustResize）直接缩布局视口。
-// 两种外壳用同一个“可视下边界”收敛：取底部工具栏上沿与键盘上沿中更靠上的一个。
+// 与大纲页共用同一套双路判断，保证两处键盘避让一致。
 function keyboardVisualInset() {
-  if (typeof window === 'undefined') return 0
-  const viewport = window.visualViewport
-  const layoutHeight = window.innerHeight || document.documentElement.clientHeight || 0
-  const visualHeight = viewport?.height || layoutHeight
-  const raw = layoutHeight - visualHeight - (viewport?.offsetTop || 0)
-  return raw > 90 ? Math.round(raw) : 0
+  return readKeyboardInset()
 }
 
 function keyboardLayoutShrink() {
@@ -940,8 +845,7 @@ function measureEditorLift() {
   if (transientView || viewTransient) return
   const rect = el.getBoundingClientRect()
   const canvasTop = wrap.value?.getBoundingClientRect().top || 0
-  const viewport = window.visualViewport
-  const viewportBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight
+  const viewportBottom = readVisibleBottom() || window.innerHeight
   // 可视下边界：优先贴着底部工具栏上沿，其次才是键盘/可视区上沿。
   let boundary = Math.min(window.innerHeight, viewportBottom) - 8
   const toolbar = document.querySelector('.bottom-toolbar')
@@ -991,7 +895,8 @@ function keepCaretVisible() {
   const toolbar = document.querySelector('.bottom-toolbar')
   const keyboardTop = vvTop + vvHeight
   const safeTop = vvTop + 64
-  const safeBottom = Math.min(keyboardTop, toolbar?.getBoundingClientRect().top ?? keyboardTop) - 90
+  // 与大纲页一致：光标底部预留 24px 安全区，再避开底部工具栏。
+  const safeBottom = Math.min(keyboardTop, toolbar?.getBoundingClientRect().top ?? keyboardTop) - 24
   const safeLeft = vvLeft + 14
   const safeRight = vvLeft + vvWidth - 14
   let dx = 0
@@ -1164,7 +1069,8 @@ function paintScene(next) {
   sceneRef.value?.setAttribute('transform', sceneTransform(next))
 }
 
-/** 手势过程中只更新外层 transform，不触发 Vue 重渲染。 */
+/** 手势过程中只更新外层 transform，不触发 Vue 重渲染；每帧最多绘制一次。 */
+let transientRaf = 0
 function applyTransientView(next) {
   // 新的手势输入到来时取消待提交的 wheel 归位，避免中途覆盖临时 transform。
   if (transientCommitTimer) {
@@ -1176,7 +1082,19 @@ function applyTransientView(next) {
     viewTransient = true
     wrap.value?.classList.add('view-gesturing')
   }
-  paintScene(next)
+  if (transientRaf) return
+  transientRaf = requestAnimationFrame(() => {
+    transientRaf = 0
+    if (transientView) paintScene(transientView)
+  })
+}
+
+// 节点量较大时，缩放期间隐藏文字（GPU 少一层字形光栅化），手势结束再精修重绘。
+const ZOOM_DEGRADE_MIN_NODES = 150
+function setZoomDegraded(on) {
+  // 只在节点量大时开启降级；关闭一律允许，避免节点变少后残留隐藏文字的类。
+  if (on && (layout.value?.nodes?.length || 0) < ZOOM_DEGRADE_MIN_NODES) return
+  wrap.value?.classList.toggle('zoom-gesturing', !!on)
 }
 
 /** 手势结束：把临时视图一次性写回响应式状态，渲染结果与临时值完全一致，不会跳变。 */
@@ -1185,6 +1103,11 @@ function commitTransientView() {
     clearTimeout(transientCommitTimer)
     transientCommitTimer = 0
   }
+  if (transientRaf) {
+    cancelAnimationFrame(transientRaf)
+    transientRaf = 0
+  }
+  setZoomDegraded(false)
   if (!transientView) return
   const next = transientView
   transientView = null
@@ -1205,6 +1128,11 @@ function cancelTransientView() {
     clearTimeout(transientCommitTimer)
     transientCommitTimer = 0
   }
+  if (transientRaf) {
+    cancelAnimationFrame(transientRaf)
+    transientRaf = 0
+  }
+  setZoomDegraded(false)
   transientView = null
   viewTransient = false
   wrap.value?.classList.remove('view-gesturing')
@@ -1894,6 +1822,7 @@ function onCanvasPointerDown(event) {
   if (event.pointerType === 'mouse' && event.button !== 0) return
   if (pointers.size === 0) {
     gestureSelection = state.selectedId
+    gestureEditing = !!state.editingId || !!cellEdit.value
     pinched = false
   }
   pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
@@ -1929,7 +1858,8 @@ function onCanvasPointerDown(event) {
     backgroundTap = null
     // 双指手势结束后不应把首指残留的点击误判成双击。
     lastTap = { id: null, at: 0 }
-    suppressEditorBlur = false
+    // 编辑中捏合缩放同样保持编辑：不收键盘、不失焦。
+    suppressEditorBlur = gestureEditing
     if (dragState.value) endDragState()
     // 首指可能已误选节点：回到双指落下前的选中状态。
     if (state.selectedId !== gestureSelection) state.selectedId = gestureSelection
@@ -2012,6 +1942,7 @@ function onPointerMove(event) {
     const nextK = clamp((pinchState.k * metrics.dist) / pinchState.dist, MIN_K, MAX_K)
     const ratio = nextK / pinchState.k
     // 只改外层 transform：不触发节点/连线的 Vue 重渲染，缩放更跟手。
+    setZoomDegraded(true)
     applyTransientView({
       k: nextK,
       x: metrics.mx - (pinchState.mx - pinchState.x) * ratio,
@@ -2023,11 +1954,15 @@ function onPointerMove(event) {
   if (panState && pointers.size === 1) {
     const dx = event.clientX - panState.x0
     const dy = event.clientY - panState.y0
-    const threshold = event.pointerType === 'touch' ? 6 : 2
-    if (Math.abs(dx) + Math.abs(dy) > threshold) {
+    const distance = Math.hypot(dx, dy)
+    // 编辑态：位移超过 8px 才算“拖动画布”，避免轻触被误判成拖动而打断编辑；
+    // 非编辑态沿用原有的跟手阈值。
+    const threshold = backgroundTap ? 8 : event.pointerType === 'touch' ? 6 : 2
+    if (!isPanning.value && distance > threshold) {
       isPanning.value = true
       cancelViewAnimation()
     }
+    if (backgroundTap && !isPanning.value) return
     applyTransientView({
       k: panState.k || view.k,
       x: panState.vx + dx,
@@ -2048,10 +1983,12 @@ function resetPanFromRemaining() {
 function onPointerUp(event) {
   const pendingTap = backgroundTap
   if (pendingTap && event.pointerId === pendingTap.pointerId) {
+    // 编辑态以 8px 为拖动阈值：小于阈值仍按原逻辑退出编辑（单击空白）。
+    const tapThreshold = 8
     const moved =
       isPanning.value ||
       !!pinchState ||
-      Math.hypot(event.clientX - pendingTap.x, event.clientY - pendingTap.y) > 3
+      Math.hypot(event.clientX - pendingTap.x, event.clientY - pendingTap.y) > tapThreshold
     const isTap = !moved && event.type !== 'pointercancel'
     backgroundTap = null
     if (isTap) {
@@ -2075,12 +2012,23 @@ function onPointerUp(event) {
   }
   if (pointers.size < 2) {
     pinchState = null
-    if (pinched) commitTransientView()
+    if (pinched) {
+      commitTransientView()
+      // 编辑中捏合缩放结束：把焦点还给编辑器，编辑栏与键盘保持原样。
+      if (gestureEditing && (state.editingId || cellEdit.value)) {
+        nextTick(() => {
+          if (cellEdit.value) cellInputRef.value?.focus?.()
+          else nodeEditorRef.value?.focus?.()
+          suppressEditorBlur = false
+        })
+      }
+    }
   }
   resetPanFromRemaining()
   if (pointers.size === 0) {
     isPanning.value = false
     panState = null
+    gestureEditing = false
     if (!pinched) commitTransientView()
   }
 }
@@ -2093,6 +2041,7 @@ function onWheel(event) {
   const base = transientView || view
   const nextK = clamp(base.k * factor, MIN_K, MAX_K)
   const ratio = nextK / base.k
+  setZoomDegraded(true)
   applyTransientView({
     k: nextK,
     x: px - (px - base.x) * ratio,

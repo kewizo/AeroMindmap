@@ -9,7 +9,14 @@ const HIGHLIGHT_FILL = '#FDE047'
 const FONT_STACK =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif'
 const MAX_PAGE_POINTS = 14400
-const MAX_IMAGE_SIDE = 1600
+// 图片按原图分辨率嵌入，只做单边上限保护：手机/WebView 4096，桌面 8192。
+const MAX_IMAGE_SIDE_MOBILE = 4096
+const MAX_IMAGE_SIDE = 8192
+
+function imageSideCap() {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : ''
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ? MAX_IMAGE_SIDE_MOBILE : MAX_IMAGE_SIDE
+}
 
 function currentTheme() {
   return THEMES.find((item) => item.name === settings.theme) || THEMES[0]
@@ -144,26 +151,6 @@ function estimatePdfWidth(text, size, letterSpacing = 0) {
   return width + letterSpacing * chars.length
 }
 
-function wrapPdfText(text, size, maxWidth) {
-  const lines = []
-  for (const paragraph of String(text ?? '').split('\n')) {
-    let current = ''
-    let width = 0
-    for (const char of Array.from(paragraph)) {
-      const charWidth = CJK_PATTERN.test(char) ? size : size * 0.52
-      if (current && width + charWidth > maxWidth) {
-        lines.push(current)
-        current = ''
-        width = 0
-      }
-      current += char
-      width += charWidth
-    }
-    lines.push(current)
-  }
-  return lines.length ? lines : ['']
-}
-
 function loadImage(src) {
   return new Promise((resolve, reject) => {
     const image = new Image()
@@ -173,24 +160,112 @@ function loadImage(src) {
   })
 }
 
-async function imageToJpeg(src, background) {
-  const image = await loadImage(src)
-  const ratio = Math.min(1, MAX_IMAGE_SIDE / Math.max(image.width || 1, image.height || 1))
-  const width = Math.max(1, Math.round((image.width || 1) * ratio))
-  const height = Math.max(1, Math.round((image.height || 1) * ratio))
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  const context = canvas.getContext('2d')
-  context.fillStyle = background
-  context.fillRect(0, 0, width, height)
-  context.imageSmoothingQuality = 'high'
-  context.drawImage(image, 0, 0, width, height)
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
+function dataUrlToBytes(src) {
+  const comma = src.indexOf(',')
+  if (comma < 0) return null
+  const meta = src.slice(5, comma)
+  if (!/;base64/i.test(meta)) return null
+  const binary = atob(src.slice(comma + 1))
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return { bytes, mime: meta.split(';')[0] }
+}
+
+/** 读取 JPEG 的组件数：1=灰度，3=YCbCr/RGB，4=CMYK（回退到重绘路径）。 */
+function jpegComponents(bytes) {
+  let index = 2
+  while (index + 9 < bytes.length) {
+    if (bytes[index] !== 0xff) {
+      index += 1
+      continue
+    }
+    const marker = bytes[index + 1]
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+      index += 2
+      continue
+    }
+    const length = (bytes[index + 2] << 8) | bytes[index + 3]
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7)) {
+      return bytes[index + 9]
+    }
+    index += 2 + length
+  }
+  return 0
+}
+
+async function deflateBytes(bytes) {
+  if (typeof CompressionStream !== 'function') return null
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'))
+    return new Uint8Array(await new Response(stream).arrayBuffer())
+  } catch {
+    return null
+  }
+}
+
+function canvasToJpegBytes(canvas) {
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.95)
   const binary = atob(dataUrl.split(',')[1] || '')
   const bytes = new Uint8Array(binary.length)
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-  return { bytes, width, height }
+  return bytes
+}
+
+/**
+ * 准备 PDF 图片对象：
+ * - 原图是 JPEG 且尺寸在上限内：直接嵌入原始字节（DCTDecode），零重编码；
+ * - 其他格式/超大图：解码成 RGB 后 Flate 压缩嵌入，仍不做 JPEG 有损重编码；
+ * - 环境不支持 CompressionStream 时才退回高质量 JPEG。
+ */
+async function preparePdfImage(src, background = '#FFFFFF') {
+  const image = await loadImage(src)
+  const naturalW = image.naturalWidth || image.width || 1
+  const naturalH = image.naturalHeight || image.height || 1
+  const cap = imageSideCap()
+  const original = dataUrlToBytes(src)
+  if (original && original.mime === 'image/jpeg' && Math.max(naturalW, naturalH) <= cap) {
+    const components = jpegComponents(original.bytes)
+    if (components === 3 || components === 1) {
+      return {
+        bytes: original.bytes,
+        width: naturalW,
+        height: naturalH,
+        filter: 'DCTDecode',
+        colorSpace: components === 1 ? 'DeviceGray' : 'DeviceRGB',
+      }
+    }
+  }
+  const ratio = Math.min(1, cap / Math.max(naturalW, naturalH))
+  const width = Math.max(1, Math.round(naturalW * ratio))
+  const height = Math.max(1, Math.round(naturalH * ratio))
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d', { willReadFrequently: true })
+  context.imageSmoothingQuality = 'high'
+  // 透明 PNG 需要垫底色，否则转 RGB 后透明区域会变成黑色。
+  context.fillStyle = background
+  context.fillRect(0, 0, width, height)
+  context.drawImage(image, 0, 0, width, height)
+  const pixels = context.getImageData(0, 0, width, height).data
+  const rgb = new Uint8Array(width * height * 3)
+  for (let index = 0, out = 0; index < pixels.length; index += 4) {
+    rgb[out] = pixels[index]
+    rgb[out + 1] = pixels[index + 1]
+    rgb[out + 2] = pixels[index + 2]
+    out += 3
+  }
+  const deflated = await deflateBytes(rgb)
+  if (deflated) {
+    return { bytes: deflated, width, height, filter: 'FlateDecode', colorSpace: 'DeviceRGB' }
+  }
+  return {
+    bytes: canvasToJpegBytes(canvas),
+    width,
+    height,
+    filter: 'DCTDecode',
+    colorSpace: 'DeviceRGB',
+  }
 }
 
 function pathTokens(path) {
@@ -437,7 +512,7 @@ export async function buildVectorPdfBase64(doc = state.doc) {
   for (const node of layout.nodes) {
     if (!node.image?.src || imageCache.has(node.image.src)) continue
     try {
-      imageCache.set(node.image.src, await imageToJpeg(node.image.src, theme.canvas))
+      imageCache.set(node.image.src, await preparePdfImage(node.image.src, theme.canvas))
     } catch {
       imageCache.set(node.image.src, null)
     }
@@ -648,33 +723,37 @@ export async function buildVectorPdfBase64(doc = state.doc) {
             )} re S`
           )
           content.push('Q')
-          const cellText = String(node.table.cells?.[row]?.[col] ?? '')
+          // 单元格文本直接消费布局阶段的几何（cellGeom），换行与对齐和画布/PNG 完全一致。
+          const cell = node.table.cellGeom?.[row]?.[col]
+          const lines = cell?.lines || []
           const cellWidth = node.table.colWidths[col]
           const cellHeight = node.table.rowHeights[row]
-          const cellSize = 11
-          const pad = 6
-          const maxLines = Math.max(1, Math.floor((cellHeight - 4) / 14))
-          const wrapped = wrapPdfText(cellText, cellSize, cellWidth - pad * 2).slice(0, maxLines)
-          const alignValue = node.table.aligns?.[row]?.[col]
-          const cellAlign =
-            alignValue === 'left' || alignValue === 'right' ? alignValue : 'center'
-          wrapped.forEach((line, lineIndex) => {
-            if (!line) return
-            const lineWidth = estimatePdfWidth(line, cellSize)
+          const cellAlign = cell?.align || 'center'
+          const cellPad = 6
+          const lineHeight = 12
+          lines.forEach((line, lineIndex) => {
+            if (!line.segments.length) return
+            const lineWidth = line.textWidth ?? line.width ?? 0
             const lineX =
               cellAlign === 'left'
-                ? x + pad
+                ? x + cellPad
                 : cellAlign === 'right'
-                  ? x + cellWidth - pad - lineWidth
+                  ? x + cellWidth - cellPad - lineWidth
                   : x + cellWidth / 2 - lineWidth / 2
             const lineY =
-              y + cellHeight / 2 + (lineIndex - (wrapped.length - 1) / 2) * 14
-            drawTextRun(lineX, lineY, line, {
-              size: cellSize,
-              color: theme.text,
-              bold: false,
-              italic: false,
-              width: lineWidth,
+              y + cellHeight / 2 + (lineIndex - (lines.length - 1) / 2) * lineHeight
+            let cursorX = lineX
+            line.segments.forEach((segment) => {
+              if (segment.text) {
+                drawTextRun(cursorX, lineY, segment.text, {
+                  size: segment.fontSize || 11,
+                  color: segment.color || theme.text,
+                  bold: !!segment.bold,
+                  italic: !!segment.italic,
+                  width: segment.width,
+                })
+              }
+              cursorX += segment.width
             })
           })
         }
@@ -687,7 +766,7 @@ export async function buildVectorPdfBase64(doc = state.doc) {
   const imageObjects = imageList.map((image, index) => {
     const header = `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${
       image.height
-    } /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${
+    } /ColorSpace /${image.colorSpace} /BitsPerComponent 8 /Filter /${image.filter} /Length ${
       image.bytes.length
     } >>\nstream\n`
     return { header, bytes: image.bytes, objectNumber: imageObjectStart + index }

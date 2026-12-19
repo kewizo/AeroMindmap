@@ -16,6 +16,7 @@ import SettingsSheet from './components/SettingsSheet.vue'
 import ExportSheet from './components/ExportSheet.vue'
 import ShareSheet from './components/ShareSheet.vue'
 import { goHome, settings, state, THEMES, withAlpha } from './store/mindmap'
+import { readKeyboardInset } from './utils/viewport'
 
 const canvasRef = ref(null)
 const homeRef = ref(null)
@@ -26,12 +27,14 @@ const pwaUpdateReady = ref(false)
 let swUpdateTimer = 0
 let backListener = null
 
-// 键盘弹出时 WebView 可能整体平移（adjustPan），用可视视口偏移抵消，保证顶栏/格式栏不被推走。
+// 键盘弹出时：顶部栏用 visualViewport.offsetTop 贴顶补偿，正文区用 --kb-inset 自行压缩，
+// 不再整体上移 App（整体位移会把标题栏/工具栏一起推出屏幕）。
 function syncViewportOffset() {
   if (typeof document === 'undefined') return
   const viewport = window.visualViewport
   const offset = Math.max(0, Math.round(viewport?.offsetTop || 0))
   document.documentElement.style.setProperty('--app-offset', `${offset}px`)
+  document.documentElement.style.setProperty('--kb-inset', `${readKeyboardInset()}px`)
 }
 
 function attachViewportOffset() {
@@ -46,6 +49,7 @@ function detachViewportOffset() {
   window.visualViewport?.removeEventListener('scroll', syncViewportOffset)
   window.removeEventListener('resize', syncViewportOffset)
   document.documentElement.style.removeProperty('--app-offset')
+  document.documentElement.style.removeProperty('--kb-inset')
 }
 
 const systemDark = ref(false)

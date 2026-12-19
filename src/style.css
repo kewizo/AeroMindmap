@@ -102,9 +102,8 @@ input:focus {
   height: 100%;
   height: 100dvh;
   width: 100%;
-  /* clip 同时阻止程序化滚动，避免键盘把整页顶栏/工具栏推走 */
+  /* clip 同时阻止程序化滚动；键盘弹出时不再整体位移，避免标题栏/工具栏被推出屏幕 */
   overflow: clip;
-  transform: translateY(var(--app-offset, 0px));
   background: var(--canvas);
 }
 
@@ -123,6 +122,8 @@ input:focus {
   -webkit-backdrop-filter: blur(16px);
   border-bottom: 1px solid var(--line);
   flex: none;
+  /* 可视视口被平移（adjustPan）时只补偿顶部栏，正文不跟着整体位移 */
+  transform: translateY(var(--app-offset, 0px));
 }
 
 .brand {
@@ -571,6 +572,11 @@ body.node-dragging .mind-svg {
 /* 手势进行中隐藏编辑浮层，避免其位置与临时 transform 脱节 */
 .canvas-wrap.view-gesturing .node-editor,
 .canvas-wrap.view-gesturing .cell-editor {
+  visibility: hidden;
+}
+
+/* 节点较多时，缩放过程中先隐藏文字，减少字形光栅化；手势结束后自动恢复 */
+.canvas-wrap.zoom-gesturing .node text {
   visibility: hidden;
 }
 
@@ -3294,6 +3300,8 @@ kbd {
   min-height: 0;
   /* clip 阻止键盘弹出时浏览器通过 scrollIntoView 把整个大纲顶栏推走。 */
   overflow: clip;
+  /* 键盘遮挡的高度由正文滚动区自己吃掉，标题栏和格式栏保持不动 */
+  padding-bottom: var(--kb-inset, 0px);
   background: var(--canvas);
 }
 
@@ -3344,6 +3352,7 @@ kbd {
 
 .outline-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 14px 8px 80px;
 }

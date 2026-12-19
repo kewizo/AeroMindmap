@@ -1,7 +1,14 @@
 import { Capacitor } from '@capacitor/core'
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
-import { computeLayout, NODE_PAD_X, relationRoutes } from '../model/layout'
+import {
+  CELL_LINE_HEIGHT,
+  CELL_PAD_X,
+  CELL_TEXT_FONT,
+  computeLayout,
+  NODE_PAD_X,
+  relationRoutes,
+} from '../model/layout'
 import { richToMarkdown } from '../model/rich'
 import { settings, state, THEMES } from '../store/mindmap'
 import { t } from '../i18n'
@@ -118,12 +125,6 @@ function tableCellY(node, row) {
   let y = node.table.y
   for (let index = 0; index < row; index += 1) y += node.table.rowHeights[index]
   return y
-}
-
-function tableCellLabel(node, row, col) {
-  const text = String(node.table.cells?.[row]?.[col] ?? '')
-  const max = Math.max(3, Math.floor((node.table.colWidths[col] - 8) / 7))
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
 
 export function buildSvgMarkup(doc = state.doc) {
@@ -273,21 +274,49 @@ export function buildSvgMarkup(doc = state.doc) {
         for (let col = 0; col < node.table.cols; col += 1) {
           const x = tableCellX(node, col)
           const y = tableCellY(node, row)
+          const width = node.table.colWidths[col]
+          const height = node.table.rowHeights[row]
           parts.push(
-            `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${node.table.colWidths[col].toFixed(
+            `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${width.toFixed(
               1
-            )}" height="${node.table.rowHeights[row].toFixed(1)}" fill="none" stroke="${
-              theme.border
-            }" stroke-width="1"/>`
+            )}" height="${height.toFixed(1)}" fill="none" stroke="${theme.border}" stroke-width="1"/>`
           )
-          parts.push(
-            `<text x="${(x + node.table.colWidths[col] / 2).toFixed(1)}" y="${(
-              y +
-              node.table.rowHeights[row] / 2
-            ).toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-size="11" fill="${
-              theme.text
-            }">${escapeXml(tableCellLabel(node, row, col))}</text>`
-          )
+          // 单元格文本直接消费布局阶段的几何，不再自行换行/估算宽度。
+          const cell = node.table.cellGeom?.[row]?.[col]
+          const lines = cell?.lines || []
+          const align = cell?.align || 'center'
+          lines.forEach((line, lineIndex) => {
+            if (!line.segments.length) return
+            const lineWidth = line.textWidth ?? line.width ?? 0
+            const left =
+              align === 'left'
+                ? x + CELL_PAD_X
+                : align === 'right'
+                  ? x + width - CELL_PAD_X - lineWidth
+                  : x + width / 2 - lineWidth / 2
+            const lineY =
+              y + height / 2 + (lineIndex - (lines.length - 1) / 2) * CELL_LINE_HEIGHT
+            const tspans = line.segments
+              .map((segment) => {
+                const attrs = [
+                  `font-weight="${segment.bold ? 700 : 500}"`,
+                  segment.italic ? 'font-style="italic"' : '',
+                  segment.underline ? 'text-decoration="underline"' : '',
+                  `fill="${escapeXml(segment.color || theme.text)}"`,
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+                return `<tspan ${attrs}>${escapeXml(segment.text)}</tspan>`
+              })
+              .join('')
+            parts.push(
+              `<text x="${left.toFixed(1)}" y="${lineY.toFixed(
+                1
+              )}" text-anchor="start" dominant-baseline="central" xml:space="preserve" font-size="${CELL_TEXT_FONT}" fill="${escapeXml(
+                theme.text
+              )}">${tspans}</text>`
+            )
+          })
         }
       }
     }
@@ -315,10 +344,9 @@ async function renderToCanvas(scale = 3, doc = state.doc) {
   try {
     const image = await loadImage(url)
     // iOS Safari 画布内存更紧：单边压到 4096、总像素约 1600 万，避免大图白屏或崩溃；
-    // 其它平台沿用 8192 / 2400 万的上限。
+    // 其它平台的单边上限与 PDF 图片一致（8192），防止低端机 OOM。
     const iosWeb = isIOSWeb()
-    // 最高 10x 导出时允许更大画布；iOS 内存更紧，仍用较低上限。
-    const maxSide = iosWeb ? 4096 : 12000
+    const maxSide = iosWeb ? 4096 : 8192
     const maxPixels = iosWeb ? 16_000_000 : 40_000_000
     const ratio = Math.max(
       0.1,

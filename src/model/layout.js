@@ -1,6 +1,11 @@
 ﻿import { normalizeHighlightRanges } from './mindmap'
 import { parseRich, splitRichMedia } from './rich'
 
+// 表格单元格排版常量：画布、PNG、PDF 共用，保证换行与对齐完全一致。
+export const CELL_TEXT_FONT = 11
+export const CELL_LINE_HEIGHT = 12
+export const CELL_PAD_X = 6
+
 // 前 10 个为常用色，色相间隔大；其余按色相环顺序补足，尽量不循环。
 export const BRANCH_COLORS = [
   '#ED121B',
@@ -1548,11 +1553,67 @@ export function computeLayout(root, options = {}) {
           colWidths = colWidths.map((value) => value * scale)
         }
       }
+      // 单元格几何在这里一次性算好：列宽、行高、每行文本与实测宽度、对齐，
+      // 画布、PNG、PDF 共用同一份，避免导出时各自估算导致错位或溢出。
+      const cellGeom = Array.from({ length: node.table.rows }, (_, row) =>
+        Array.from({ length: node.table.cols }, (_, col) => {
+          const width = colWidths[col] || 84
+          const height = rowHeights[row] || 30
+          const plain = String(node.table.cells?.[row]?.[col] ?? '')
+          const html = node.table.cellHtml?.[row]?.[col] || ''
+          const alignValue = node.table.aligns?.[row]?.[col]
+          const align =
+            alignValue === 'left' || alignValue === 'right' ? alignValue : 'center'
+          const runs = html
+            ? buildRunsFromHtml(html, { bold: false, italic: false, underline: false })
+            : plain
+              ? toRunItems(
+                  [{ text: plain, bold: false, italic: false, underline: false, color: '' }],
+                  { bold: false, italic: false, underline: false }
+                )
+              : []
+          const maxWidth = Math.max(1, width - CELL_PAD_X * 2)
+          const maxLines = Math.max(1, Math.floor((height - 4) / CELL_LINE_HEIGHT))
+          let lines = runs.length
+            ? wrapRuns(runs, maxWidth, CELL_TEXT_FONT, 0, [], 0)
+            : [{ segments: [], width: 0 }]
+          if (lines.length > maxLines) {
+            lines = lines.slice(0, maxLines)
+            const last = lines[lines.length - 1]
+            if (last) {
+              const ellipsisWidth = measure('…', CELL_TEXT_FONT, 500)
+              last.segments.push({
+                text: '…',
+                bold: false,
+                italic: false,
+                underline: false,
+                color: '',
+                fontSize: CELL_TEXT_FONT,
+                hl: false,
+                width: ellipsisWidth,
+              })
+              last.width += ellipsisWidth
+            }
+          }
+          if (!lines.length) lines = [{ segments: [], width: 0 }]
+          lines.forEach((line) => {
+            let cursorX = 0
+            line.segments.forEach((segment) => {
+              segment.highlight = !!segment.hl
+              segment.x = cursorX
+              cursorX += segment.width
+            })
+            line.textWidth = line.width
+          })
+          return { width, height, align, lines }
+        })
+      )
       return {
         rows: node.table.rows,
         cols: node.table.cols,
         cells: node.table.cells,
         cellHtml: node.table.cellHtml,
+        cellGeom,
         colWidths,
         rowHeights,
         aligns: node.table.aligns,

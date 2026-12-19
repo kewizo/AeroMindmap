@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import FormatBar from './FormatBar.vue'
 import OutlineRichEditor from './OutlineRichEditor.vue'
 import { t } from '../i18n'
+import { readVisibleBottom } from '../utils/viewport'
 import {
   addChild,
   addSibling,
@@ -137,6 +138,9 @@ const canAddRow = computed(() => !!selectedRow.value)
 
 // 光标所在行的格式状态，用于格式栏显示/操作当前行。
 const caretFormat = ref(null)
+// 大纲正文滚动容器：键盘弹起时只压缩它的高度，光标进入安全区时滚动内容本身。
+const listEl = ref(null)
+let caretScrollRaf = 0
 const rowEditors = new Map()
 
 function setRowEditor(id, editor) {
@@ -158,6 +162,7 @@ function syncCaretState() {
     return
   }
   if (active.dataset.nodeId !== state.selectedId) return
+  scheduleCaretScroll()
   const anchor = window.getSelection()?.anchorNode
   const element = anchor?.nodeType === 1 ? anchor : anchor?.parentElement
   const lineEl = element?.closest?.('.outline-line')
@@ -180,6 +185,34 @@ function syncCaretState() {
     fontSize: computed?.fontSize || '',
     align: lineEl?.style?.textAlign || '',
   }
+}
+
+// 键盘遮住正文下沿时，只滚动大纲列表，让光标停在距底 24px 的安全区内。
+function scheduleCaretScroll() {
+  if (caretScrollRaf) return
+  caretScrollRaf = requestAnimationFrame(() => {
+    caretScrollRaf = 0
+    keepCaretInList()
+  })
+}
+
+function keepCaretInList() {
+  const list = listEl.value
+  const active = document.activeElement
+  if (!list || !active?.isContentEditable) return
+  const selection = window.getSelection()
+  if (!selection?.rangeCount) return
+  const range = selection.getRangeAt(0)
+  const rect = range.getClientRects?.()[0] || range.getBoundingClientRect()
+  if (!rect || (!rect.height && !rect.width)) return
+  const listRect = list.getBoundingClientRect()
+  const safeBottom = Math.min(listRect.bottom, readVisibleBottom()) - 24
+  const safeTop = listRect.top + 12
+  let delta = 0
+  if (rect.bottom > safeBottom) delta = rect.bottom - safeBottom
+  else if (rect.top < safeTop) delta = rect.top - safeTop
+  if (Math.abs(delta) < 0.5) return
+  list.scrollTop += delta
 }
 
 // 未在输入时，Ctrl/Cmd+Z 与导图一样走文件级撤销/重做。
@@ -205,6 +238,8 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('resize', syncViewportWidth)
   window.addEventListener('orientationchange', syncViewportWidth)
+  window.visualViewport?.addEventListener('resize', scheduleCaretScroll)
+  window.visualViewport?.addEventListener('scroll', scheduleCaretScroll)
   syncViewportWidth()
 })
 onBeforeUnmount(() => {
@@ -212,6 +247,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('resize', syncViewportWidth)
   window.removeEventListener('orientationchange', syncViewportWidth)
+  window.visualViewport?.removeEventListener('resize', scheduleCaretScroll)
+  window.visualViewport?.removeEventListener('scroll', scheduleCaretScroll)
+  if (caretScrollRaf) cancelAnimationFrame(caretScrollRaf)
+  caretScrollRaf = 0
 })
 
 // 提交或行数变化后，让其它行按最新宽度重新测量，避免同字号显示大小不一致。
@@ -594,7 +633,7 @@ function linkStyle(row) {
       </template>
     </FormatBar>
 
-    <div class="outline-list" :class="{ 'outline-horizontal': horizontalOutline }">
+    <div ref="listEl" class="outline-list" :class="{ 'outline-horizontal': horizontalOutline }">
       <div
         v-for="row in rows"
         :key="row.node.id"
