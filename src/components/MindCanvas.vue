@@ -112,6 +112,8 @@ let viewAnimationDone = null
 let gestureSelection = null
 // 手势开始前是否处于编辑态：编辑中拖动/缩放不 commit、不 blur，手势结束恢复焦点。
 let gestureEditing = false
+// 最近一次“编辑态手势”结束的时间：用于识别浏览器在手势后补发的 blur。
+let lastEditingGestureEndAt = 0
 let pinched = false
 let tapCenterTimer = null
 let lastTap = { id: null, at: 0 }
@@ -1085,16 +1087,34 @@ function applyTransientView(next) {
   if (transientRaf) return
   transientRaf = requestAnimationFrame(() => {
     transientRaf = 0
-    if (transientView) paintScene(transientView)
+    if (!transientView) return
+    paintScene(transientView)
+    // 编辑态下把编辑浮层一起跟着位移/缩放，保持可见且不触发 blur。
+    syncEditingOverlay(transientView)
   })
 }
 
-// 节点量较大时，缩放期间隐藏文字（GPU 少一层字形光栅化），手势结束再精修重绘。
-const ZOOM_DEGRADE_MIN_NODES = 150
-function setZoomDegraded(on) {
-  // 只在节点量大时开启降级；关闭一律允许，避免节点变少后残留隐藏文字的类。
-  if (on && (layout.value?.nodes?.length || 0) < ZOOM_DEGRADE_MIN_NODES) return
-  wrap.value?.classList.toggle('zoom-gesturing', !!on)
+/** 编辑浮层跟随临时视图变换，避免手势中编辑框被隐藏或与节点脱节。 */
+function syncEditingOverlay(next) {
+  const el = editorEl.value
+  if (!gestureEditing || !el) return
+  const baseK = view.k || 1
+  const factor = (next.k || baseK) / baseK
+  const baseX = next.x - factor * view.x
+  const baseY = next.y - factor * view.y
+  const left = Number.parseFloat(el.style.left) || 0
+  const top = Number.parseFloat(el.style.top) || 0
+  el.style.transformOrigin = '0 0'
+  el.style.transform = `translate(${baseX + (factor - 1) * left}px, ${
+    baseY + (factor - 1) * top
+  }px) scale(${factor})`
+}
+
+function resetEditingOverlayTransform() {
+  const el = editorEl.value
+  if (!el) return
+  el.style.transform = ''
+  el.style.transformOrigin = ''
 }
 
 /** 手势结束：把临时视图一次性写回响应式状态，渲染结果与临时值完全一致，不会跳变。 */
@@ -1107,7 +1127,7 @@ function commitTransientView() {
     cancelAnimationFrame(transientRaf)
     transientRaf = 0
   }
-  setZoomDegraded(false)
+  resetEditingOverlayTransform()
   if (!transientView) return
   const next = transientView
   transientView = null
@@ -1132,7 +1152,7 @@ function cancelTransientView() {
     cancelAnimationFrame(transientRaf)
     transientRaf = 0
   }
-  setZoomDegraded(false)
+  resetEditingOverlayTransform()
   transientView = null
   viewTransient = false
   wrap.value?.classList.remove('view-gesturing')
@@ -1942,7 +1962,6 @@ function onPointerMove(event) {
     const nextK = clamp((pinchState.k * metrics.dist) / pinchState.dist, MIN_K, MAX_K)
     const ratio = nextK / pinchState.k
     // 只改外层 transform：不触发节点/连线的 Vue 重渲染，缩放更跟手。
-    setZoomDegraded(true)
     applyTransientView({
       k: nextK,
       x: metrics.mx - (pinchState.mx - pinchState.x) * ratio,
@@ -1994,13 +2013,8 @@ function onPointerUp(event) {
     if (isTap) {
       exitEditingFromBlank()
     } else {
-      // 拖动结束后恢复编辑焦点（保留原光标），等 blur 事件过去再解除保护。
-      const cellInput = cellInputRef.value
-      nextTick(() => {
-        if (cellInput) cellInput.focus()
-        else nodeEditorRef.value?.focus?.()
-        suppressEditorBlur = false
-      })
+      // 拖动结束后恢复编辑焦点与选区，等浏览器补发的 blur 过去再解除保护。
+      restoreEditingFocus()
     }
   }
 
@@ -2014,20 +2028,22 @@ function onPointerUp(event) {
     pinchState = null
     if (pinched) {
       commitTransientView()
-      // 编辑中捏合缩放结束：把焦点还给编辑器，编辑栏与键盘保持原样。
-      if (gestureEditing && (state.editingId || cellEdit.value)) {
-        nextTick(() => {
-          if (cellEdit.value) cellInputRef.value?.focus?.()
-          else nodeEditorRef.value?.focus?.()
-          suppressEditorBlur = false
-        })
-      }
+      // 编辑中捏合缩放结束：把焦点和选区还给编辑器，编辑栏与键盘保持原样。
+      if (gestureEditing) restoreEditingFocus()
     }
   }
   resetPanFromRemaining()
   if (pointers.size === 0) {
     isPanning.value = false
     panState = null
+    if (gestureEditing) {
+      lastEditingGestureEndAt = performance.now()
+      resetEditingOverlayTransform()
+      // 兜底：编辑器没被成功 focus 时也要解除 blur 保护，避免之后无法正常提交。
+      setTimeout(() => {
+        suppressEditorBlur = false
+      }, 320)
+    }
     gestureEditing = false
     if (!pinched) commitTransientView()
   }
@@ -2041,7 +2057,6 @@ function onWheel(event) {
   const base = transientView || view
   const nextK = clamp(base.k * factor, MIN_K, MAX_K)
   const ratio = nextK / base.k
-  setZoomDegraded(true)
   applyTransientView({
     k: nextK,
     x: px - (px - base.x) * ratio,
@@ -2274,6 +2289,18 @@ function applyParagraphAlignToDom(index, value) {
 
 function onEditorBlur() {
   if (suppressEditorBlur || toolbarInteracting) return
+  // 手势进行中/刚结束时浏览器可能强制 blur（触控、指针捕获、重排），
+  // 这种 blur 不代表用户离开编辑器：不提交，立刻把焦点和选区还回去。
+  if (
+    state.editingId &&
+    (pointers.size > 0 ||
+      isPanning.value ||
+      transientView ||
+      performance.now() - lastEditingGestureEndAt < 250)
+  ) {
+    restoreEditingFocus()
+    return
+  }
   commitEdit()
 }
 
@@ -2298,6 +2325,14 @@ function keepEditingForToolbar() {
 
 // 拖动/平移结束后把焦点还给编辑器；focus 本身保持原选区，不会把光标挪到末尾。
 function restoreEditingFocus() {
+  if (cellEdit.value) {
+    const input = cellInputRef.value
+    nextTick(() => {
+      if (input && document.activeElement !== input) input.focus()
+      suppressEditorBlur = false
+    })
+    return
+  }
   if (!state.editingId) {
     suppressEditorBlur = false
     return
@@ -2937,7 +2972,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
 
       <rect class="canvas-bg" width="100%" height="100%" :fill="backgroundFill" />
 
-      <g ref="sceneRef">
+      <g ref="sceneRef" class="mind-scene">
         <path
           v-for="edge in layout.edges"
           :key="edge.id"
@@ -3386,7 +3421,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
         @measure="onEditorMeasure"
         @commit="commitEdit"
         @cancel="cancelEditing"
-        @blur="commitEdit"
+        @blur="onEditorBlur"
         @history="onEditorHistory"
         @style="applyEditingNodeStyle"
       />

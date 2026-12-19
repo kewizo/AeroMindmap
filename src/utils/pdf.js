@@ -9,9 +9,11 @@ const HIGHLIGHT_FILL = '#FDE047'
 const FONT_STACK =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif'
 const MAX_PAGE_POINTS = 14400
-// 图片按原图分辨率嵌入，只做单边上限保护：手机/WebView 4096，桌面 8192。
+// 图片按原图分辨率嵌入，只做单边/总像素上限保护：手机 4096，桌面 12000。
+// 只要原图在上限内就原样嵌入（JPEG 直接原字节），不再降到 1600px 重编码。
 const MAX_IMAGE_SIDE_MOBILE = 4096
-const MAX_IMAGE_SIDE = 8192
+const MAX_IMAGE_SIDE = 12000
+const MAX_IMAGE_PIXELS = 36_000_000
 
 function imageSideCap() {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : ''
@@ -223,7 +225,12 @@ async function preparePdfImage(src, background = '#FFFFFF') {
   const naturalH = image.naturalHeight || image.height || 1
   const cap = imageSideCap()
   const original = dataUrlToBytes(src)
-  if (original && original.mime === 'image/jpeg' && Math.max(naturalW, naturalH) <= cap) {
+  if (
+    original &&
+    original.mime === 'image/jpeg' &&
+    Math.max(naturalW, naturalH) <= cap &&
+    naturalW * naturalH <= MAX_IMAGE_PIXELS
+  ) {
     const components = jpegComponents(original.bytes)
     if (components === 3 || components === 1) {
       return {
@@ -235,7 +242,11 @@ async function preparePdfImage(src, background = '#FFFFFF') {
       }
     }
   }
-  const ratio = Math.min(1, cap / Math.max(naturalW, naturalH))
+  const ratio = Math.min(
+    1,
+    cap / Math.max(naturalW, naturalH),
+    Math.sqrt(MAX_IMAGE_PIXELS / (naturalW * naturalH))
+  )
   const width = Math.max(1, Math.round(naturalW * ratio))
   const height = Math.max(1, Math.round(naturalH * ratio))
   const canvas = document.createElement('canvas')

@@ -138,6 +138,9 @@ export function buildSvgMarkup(doc = state.doc) {
   const background = theme.canvas
 
   const parts = []
+  // 节点插图在 SVG 里照常输出（保底），同时记录位置，栅格化后再用原图直绘一遍，
+  // 避免图片经过“SVG → 位图”两次重采样导致发虚。
+  const images = []
   parts.push(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
   )
@@ -205,6 +208,13 @@ export function buildSvgMarkup(doc = state.doc) {
           1
         )}" preserveAspectRatio="xMidYMid meet"/>`
       )
+      images.push({
+        src: node.image.src,
+        x: node.x + node.image.x + offsetX,
+        y: node.y + node.image.y + offsetY,
+        w: node.image.w,
+        h: node.image.h,
+      })
     }
 
     const textBlocks =
@@ -325,7 +335,7 @@ export function buildSvgMarkup(doc = state.doc) {
   }
 
   parts.push('</g></svg>')
-  return { markup: parts.join(''), width, height }
+  return { markup: parts.join(''), width, height, images }
 }
 
 function loadImage(src) {
@@ -337,17 +347,63 @@ function loadImage(src) {
   })
 }
 
+/**
+ * 用原图在导出位图上重绘节点插图。
+ * 位置/大小与 SVG `<image>` 的 xMidYMid meet 完全一致，但像素来自原图而不是
+ * “SVG 位图化后的结果”，高倍率导出时插图不会被二次降采样。
+ */
+async function drawNodeImages(context, images, ratio) {
+  if (!images?.length) return
+  const cache = new Map()
+  // 同一张图可能被多个节点复用：统计剩余次数，用完即释放解码后的位图。
+  const remaining = new Map()
+  images.forEach((item) => remaining.set(item.src, (remaining.get(item.src) || 0) + 1))
+  context.imageSmoothingEnabled = true
+  context.imageSmoothingQuality = 'high'
+  for (const item of images) {
+    const left = remaining.get(item.src) - 1
+    if (left > 0) remaining.set(item.src, left)
+    else {
+      remaining.delete(item.src)
+    }
+    let pending = cache.get(item.src)
+    if (!pending) {
+      pending = loadImage(item.src).catch(() => null)
+      cache.set(item.src, pending)
+    }
+    const image = await pending
+    if (!image) continue
+    const naturalW = image.naturalWidth || image.width
+    const naturalH = image.naturalHeight || image.height
+    if (!naturalW || !naturalH) continue
+    // 与 preserveAspectRatio="xMidYMid meet" 一致：等比缩放后居中。
+    const fit = Math.min(item.w / naturalW, item.h / naturalH)
+    const drawW = naturalW * fit
+    const drawH = naturalH * fit
+    const drawX = item.x + (item.w - drawW) / 2
+    const drawY = item.y + (item.h - drawH) / 2
+    context.drawImage(
+      image,
+      drawX * ratio,
+      drawY * ratio,
+      drawW * ratio,
+      drawH * ratio
+    )
+    if (!remaining.has(item.src)) cache.delete(item.src)
+  }
+}
+
 async function renderToCanvas(scale = 3, doc = state.doc) {
-  const { markup, width, height } = buildSvgMarkup(doc)
+  const { markup, width, height, images } = buildSvgMarkup(doc)
   const blob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   try {
     const image = await loadImage(url)
-    // iOS Safari 画布内存更紧：单边压到 4096、总像素约 1600 万，避免大图白屏或崩溃；
-    // 其它平台的单边上限与 PDF 图片一致（8192），防止低端机 OOM。
+    // 上限只用于兜底防 OOM，不再低于推荐倍率：桌面单边 12000 / 6400 万像素，
+    // 超出时按倍率整体降级（仍保留 rAF 外的最大可用分辨率），不做图像内压缩。
     const iosWeb = isIOSWeb()
-    const maxSide = iosWeb ? 4096 : 8192
-    const maxPixels = iosWeb ? 16_000_000 : 40_000_000
+    const maxSide = iosWeb ? 4096 : 12000
+    const maxPixels = iosWeb ? 16_000_000 : 64_000_000
     const ratio = Math.max(
       0.1,
       Math.min(
@@ -366,6 +422,7 @@ async function renderToCanvas(scale = 3, doc = state.doc) {
     context.fillStyle = currentTheme().canvas
     context.fillRect(0, 0, canvas.width, canvas.height)
     context.drawImage(image, 0, 0, canvas.width, canvas.height)
+    await drawNodeImages(context, images, ratio)
     return { canvas, width, height, scale: ratio }
   } finally {
     URL.revokeObjectURL(url)

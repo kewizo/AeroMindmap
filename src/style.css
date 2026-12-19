@@ -569,15 +569,13 @@ body.node-dragging .mind-svg {
   color: #dc2626;
 }
 
-/* 手势进行中隐藏编辑浮层，避免其位置与临时 transform 脱节 */
-.canvas-wrap.view-gesturing .node-editor,
-.canvas-wrap.view-gesturing .cell-editor {
-  visibility: hidden;
-}
-
-/* 节点较多时，缩放过程中先隐藏文字，减少字形光栅化；手势结束后自动恢复 */
-.canvas-wrap.zoom-gesturing .node text {
-  visibility: hidden;
+/*
+ * 手势期间不再隐藏编辑浮层：把正在聚焦的 contenteditable 变成 hidden 会触发 blur，
+ * 进而收起键盘、丢选区。编辑浮层改为跟随临时 transform 一起位移（见 MindCanvas）。
+ * 节点文字在缩放/平移中也始终可见，性能只靠 rAF 单帧节流与 transform 更新。
+ */
+.canvas-wrap.view-gesturing .mind-scene {
+  will-change: transform;
 }
 
 .node-editor input {
