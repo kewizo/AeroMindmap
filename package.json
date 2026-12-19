@@ -1,7 +1,7 @@
 {
   "name": "aeromindmap",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "description": "AeroMindmap - 自研轻量思维导图（Vue 3 + SVG + Capacitor）",
   "scripts": {
