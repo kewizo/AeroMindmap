@@ -24,7 +24,13 @@ export const editorActions = {
   keepEditing: null,
   // 由画布注册：编辑中把节点级样式（字号、字间距、行间距）实时应用到编辑层。
   applyNodeStyle: null,
+  // 由画布注册：打开工具面板期间保持编辑会话（不提交、不丢焦点与选区）。
+  holdEditing: null,
+  // 由画布注册：工具面板改了表格尺寸/行列后，把同一份数据推回编辑器。
+  refreshTable: null,
   setFormat: null,
+  // 由编辑器注册：设置光标所在单元格的垂直对齐。
+  setCellVAlign: null,
   toggleHighlight: null,
   lineBreak: null,
   focus: null,
@@ -46,6 +52,9 @@ export function resetEditorState() {
   editorActions.commitEditing = null
   editorActions.keepEditing = null
   editorActions.applyNodeStyle = null
+  editorActions.holdEditing = null
+  editorActions.refreshTable = null
+  editorActions.setCellVAlign = null
   editorActions.setFormat = null
   editorActions.toggleHighlight = null
   editorActions.lineBreak = null

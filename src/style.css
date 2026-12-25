@@ -251,6 +251,204 @@ input:focus {
   pointer-events: all;
 }
 
+/* 节点卡片：文字、图片、表格、编辑态共用同一张卡片，位置/尺寸/换行/对齐直接消费 layout 结果 */
+.node-cards {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+  transform-origin: 0 0;
+  z-index: 1;
+}
+
+.node-card {
+  position: absolute;
+  box-sizing: border-box;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.node-card-text {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.node-card-line {
+  white-space: pre;
+}
+
+.node-card-line span {
+  white-space: pre;
+}
+
+/* 图片与表格：几何全部来自布局阶段，与导出的位置/比例一致 */
+.node-card-image {
+  position: absolute;
+  object-fit: contain;
+  pointer-events: none;
+  border-radius: 4px;
+}
+
+.node-card-table {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line-strong);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.node-card-td {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  /* 上下留白与布局阶段的 CELL_PAD_Y 一致，垂直对齐三种状态才不会偏 */
+  padding: 4px 6px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  color: var(--node-text);
+  font-weight: 500;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.node-card-td.is-last-col {
+  border-right: none;
+}
+
+.node-card-td.is-last-row {
+  border-bottom: none;
+}
+
+/* 选中表格节点后，点单元格即可就地编辑 */
+.node-card-table.is-interactive {
+  pointer-events: auto;
+}
+
+.node-card-table.is-interactive .node-card-td {
+  cursor: text;
+}
+
+/* 表格分界线命中区：8px 透明条，盖在单元格之上，拖动时改列宽/行高 */
+.node-card-divider {
+  position: absolute;
+  z-index: 1;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.node-card-divider.is-col {
+  cursor: ew-resize;
+}
+
+.node-card-divider.is-row {
+  cursor: ns-resize;
+}
+
+.node-card-cell-editor {
+  position: absolute;
+  z-index: 2;
+  box-sizing: border-box;
+  min-width: 0;
+  pointer-events: auto;
+  padding: 0 4px;
+  border: 1px solid var(--primary);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--node-text);
+  font-family: inherit;
+  font-weight: 500;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow: hidden;
+  resize: none;
+  outline: none;
+}
+
+/* 链接徽标：卡片自己绘制，避免被不透明卡片背景盖住 */
+.node-card-link {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 14px;
+  height: 14px;
+  /* 卡片文字层整体 pointer-events: none，只有徽标自己接管点击 */
+  pointer-events: auto;
+  cursor: pointer;
+  /* 编辑态编辑器盖满卡片，徽标要压在上面才看得见、点得到 */
+  z-index: 3;
+  padding: 0;
+  background: none;
+  line-height: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.node-card-link:hover {
+  color: var(--primary);
+}
+
+.node-card-link svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.node-card-cell-line {
+  white-space: pre;
+  overflow: hidden;
+}
+
+/* 编辑态：在原卡片里原地接管，尺寸与字号都是场景坐标 */
+.node-card-editor {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: visible;
+  pointer-events: auto;
+}
+
+.node-card-editor > .node-editor-tiptap {
+  width: 100%;
+}
+
+/* 拖动幽灵：与卡片同层，避免被其它卡片遮挡 */
+.node-card-ghost {
+  opacity: 0.72;
+  outline: 2px dashed var(--primary);
+  outline-offset: 5px;
+  z-index: 3;
+}
+
+.node-card.is-dragging {
+  opacity: 0;
+}
+
+.node-card.is-blocked {
+  opacity: 0.35;
+  filter: grayscale(1);
+}
+
+.node-card.is-editing {
+  z-index: 4;
+  pointer-events: auto;
+  box-shadow: 0 0 0 2px var(--primary) !important;
+}
+
+.node-card.is-editing .node-card-text,
+.node-card.is-editing .node-card-table {
+  visibility: hidden;
+}
+
 .node {
   cursor: pointer;
 }
@@ -353,25 +551,6 @@ body.node-dragging .mind-svg {
 .node.selected .toggle,
 .node.collapsed .toggle {
   opacity: 1;
-}
-
-.node-editor {
-  position: absolute;
-  z-index: 8;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  transform: translateZ(0);
-  pointer-events: none;
-  overflow: visible;
-}
-
-.node-editor-idle {
-  display: none;
 }
 
 .node-editor-tiptap {
@@ -535,86 +714,14 @@ body.node-dragging .mind-svg {
   background: var(--primary);
 }
 
-/* 单元格内表格操作条 */
-.node-table-tools {
-  position: absolute;
-  z-index: 12;
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--surface);
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
-  font-size: 11px;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.node-table-tools button {
-  padding: 4px 5px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--node-text);
-  font: inherit;
-  cursor: pointer;
-}
-
-.node-table-tools button:hover {
-  background: var(--line);
-}
-
-.node-table-tools button.danger {
-  color: #dc2626;
-}
-
 /*
- * 手势期间不再隐藏编辑浮层：把正在聚焦的 contenteditable 变成 hidden 会触发 blur，
- * 进而收起键盘、丢选区。编辑浮层改为跟随临时 transform 一起位移（见 MindCanvas）。
+ * 手势期间不再隐藏编辑卡片：把正在聚焦的 contenteditable 变成 hidden 会触发 blur，
+ * 进而收起键盘、丢选区。编辑内容长在卡片层里，跟随同一套 transform 一起位移。
  * 节点文字在缩放/平移中也始终可见，性能只靠 rAF 单帧节流与 transform 更新。
  */
-.canvas-wrap.view-gesturing .mind-scene {
+.canvas-wrap.view-gesturing .mind-scene,
+.canvas-wrap.view-gesturing .node-cards {
   will-change: transform;
-}
-
-.node-editor input {
-  width: 100%;
-  border: none;
-  background: transparent;
-  text-align: center;
-  font-weight: 600;
-  padding: 0 6px;
-  color: var(--ink);
-}
-
-/* 表格单元格内联编辑 */
-.cell-editor {
-  position: absolute;
-  z-index: 9;
-  display: flex;
-  transform: translateZ(0);
-}
-
-.cell-editor-input {
-  box-sizing: border-box;
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-  padding: 2px;
-  border: 1px solid var(--primary);
-  border-radius: 3px;
-  background: var(--surface);
-  color: var(--node-text);
-  font-family: inherit;
-  font-weight: 500;
-  font-size: inherit;
-  line-height: 1.25;
-  text-align: center;
-  white-space: pre-wrap;
-  overflow: auto;
-  resize: none;
-  outline: none;
 }
 
 /* 编辑态行内媒体：与文字同处一个 contenteditable，像 Word 行内对象一样随文字流排列 */
@@ -645,7 +752,8 @@ body.node-dragging .mind-svg {
 
 .inline-media-table td {
   box-sizing: border-box;
-  padding: 0 2px;
+  /* 上下留白与布局阶段的 CELL_PAD_Y 一致，垂直对齐三档才和导图/导出对得上 */
+  padding: 4px 2px;
   border: 1px solid var(--line);
   color: var(--node-text);
   line-height: 1.15;
@@ -904,7 +1012,7 @@ body.node-dragging .mind-svg {
   background: color-mix(in srgb, var(--danger) 18%, transparent);
 }
 
-/* 功能面板：表格参数两行两列，分支线与线宽等字段右对齐 */
+/* 工具面板：表格参数两行两列，分支线与线宽等字段右对齐 */
 .adjust-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -942,6 +1050,187 @@ body.node-dragging .mind-svg {
   text-align: center;
 }
 
+/* 当前行/列：标签在上、数值框在下，窄屏也不会把输入框挤没。 */
+.adjust-cell-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.adjust-cell-stack .stepper {
+  justify-content: space-between;
+}
+
+.adjust-cell-stack .stepper .size-input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 当前行/列：可直接手填数值，配 −/+ 步进；数值框只占步进器中间一格。 */
+.adjust-cell .stepper .size-input {
+  width: 46px;
+  height: 22px;
+  padding: 0 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.adjust-cell .stepper .size-input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.adjust-cell .stepper .size-input::-webkit-outer-spin-button,
+.adjust-cell .stepper .size-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.adjust-cell .stepper .size-input {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+/* 表格参数里的次级标题（当前行与当前列） */
+.settings-label.adjust-sub {
+  margin-top: 14px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+
+/* 整表统一值 + 混合状态需要更宽的显示位 */
+.adjust-field .stepper em {
+  min-width: 48px;
+}
+
+/* 表格操作条：脱离缩放层的屏幕浮层，尺寸与字号恒定，按表格矩形定位 */
+.node-table-tools {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: max-content;
+  height: 30px;
+  padding: 0 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--elevated);
+  box-shadow: 0 8px 22px -10px rgba(15, 23, 42, 0.45);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+.node-table-tools button {
+  flex: none;
+  padding: 5px 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--node-text);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.node-table-tools button:hover {
+  background: var(--track);
+}
+
+.node-table-tools button.danger {
+  color: var(--danger);
+}
+
+/* 编辑中的卡片抬到同层最上，操作条不会被相邻卡片盖住 */
+.node-card.is-editing {
+  z-index: 2;
+}
+
+/* 链接工具：一行输入框 + 修改 / 删除两个按钮 */
+.link-tool-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 14px;
+  color: var(--ink);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.link-tool-input:focus {
+  border-color: var(--primary);
+}
+
+.link-tool-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* 分支线 / 单元格对齐：同一套「等分铺满」样式，一行图标按钮用图案代替文字 */
+.icon-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.icon-row .style-icon-btn {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.branch-style-sep {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--line-strong);
+}
+
+.style-icon-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 30px;
+  border-radius: 9px;
+  color: var(--ink-2);
+  background: var(--track);
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.style-icon-btn svg {
+  width: 20px;
+  height: 20px;
+}
+
+.style-icon-btn.active {
+  color: #fff;
+  background: var(--primary);
+}
+
+.style-icon-btn:hover {
+  background: var(--track-strong);
+}
+
+.style-icon-btn.active:hover {
+  background: var(--primary);
+}
+
 .adjust-field {
   display: flex;
   align-items: center;
@@ -965,18 +1254,23 @@ body.node-dragging .mind-svg {
   width: 184px;
 }
 
-/* 箭头四个选项文字更长：固定上限宽度，窄屏时自动压缩，保证不换行 */
-.arrow-segmented {
-  flex: 0 1 280px;
-  width: 280px;
-  max-width: 100%;
-  min-width: 0;
+/* 整表尺寸：统一 / 混合 */
+.size-mode-segmented {
+  width: 120px;
 }
 
-.arrow-segmented button {
-  padding: 0 1px;
-  font-size: 11px;
-  white-space: nowrap;
+/* 混合态：「全部行高 / 全部列宽」整体变浅且不可调整 */
+.adjust-field.is-disabled {
+  color: var(--muted);
+  opacity: 0.55;
+}
+
+.adjust-field.is-disabled .stepper {
+  pointer-events: none;
+}
+
+.adjust-field.is-disabled .stepper em {
+  color: var(--muted);
 }
 
 .adjust-empty {
@@ -988,6 +1282,8 @@ body.node-dragging .mind-svg {
 
 .tool-btn:active {
   transform: scale(0.96);
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 
 .tool-btn:disabled {
@@ -3481,6 +3777,26 @@ kbd {
   animation: fade-in 0.12s ease;
 }
 
+/* 次级菜单入口：右侧箭头推到行尾 */
+.outline-media-menu .menu-chevron {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  opacity: 0.55;
+  flex: none;
+}
+
+/* 插入链接只有一个输入框，字段区改成单列 */
+.link-fields {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.link-fields input {
+  font-size: 15px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 .outline-row.root {
   margin-bottom: 4px;
 }
@@ -4110,6 +4426,12 @@ kbd {
 
 .select-actions .new-doc-btn {
   height: 36px;
+}
+
+/* 多选批量删除 */
+.select-actions .new-doc-btn.danger {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
 
 /* 项目详情 */

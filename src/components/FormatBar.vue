@@ -1,13 +1,17 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { t } from '../i18n'
+import { clickStep, pressStep } from '../utils/stepPress'
 import { editorActions } from '../editor/bridge'
 
 const props = defineProps({
   node: { type: Object, required: true },
   align: { type: String, default: '' },
+  // 当前垂直对齐：表格内取当前单元格，普通节点取节点样式。
+  valign: { type: String, default: '' },
+  // 垂直对齐只对表格单元格有意义：光标不在单元格内时整组隐藏。
+  inTableCell: { type: Boolean, default: false },
   format: { type: Object, default: null },
-  hideAlign: { type: Boolean, default: false },
   hideBg: { type: Boolean, default: false },
 })
 
@@ -48,9 +52,20 @@ const palettePanel = ref(null)
 const palettePos = ref({ left: 0, top: 0 })
 
 const aligns = computed(() => [
-  { value: 'left', label: t('左对齐') },
-  { value: 'center', label: t('居中') },
-  { value: 'right', label: t('右对齐') },
+  { value: 'left', label: t('左对齐'), path: 'M4 6h16M4 12h10M4 18h12' },
+  { value: 'center', label: t('居中'), path: 'M4 6h16M7 12h10M6 18h12' },
+  { value: 'right', label: t('右对齐'), path: 'M4 6h16M10 12h10M8 18h12' },
+])
+
+// 垂直对齐沿用 Word 式「箭头 + 基准线」图标，与工具面板里的一致。
+const valigns = computed(() => [
+  { value: 'top', label: t('顶端对齐'), path: 'M4 4h16M12 20V9M8.5 12.5 12 9l3.5 3.5' },
+  {
+    value: 'middle',
+    label: t('垂直居中'),
+    path: 'M4 12h16M12 3v4M9.5 4.5 12 7l2.5-2.5M12 21v-4M9.5 19.5 12 17l2.5 2.5',
+  },
+  { value: 'bottom', label: t('底端对齐'), path: 'M4 20h16M12 4v11M8.5 11.5 12 15l3.5-3.5' },
 ])
 
 const size = computed(() => {
@@ -59,6 +74,10 @@ const size = computed(() => {
   return Math.round(props.node.fontSize)
 })
 const activeAlign = computed(() => props.align || props.node.align)
+const activeValign = computed(() => {
+  const value = props.valign || props.node.vAlign
+  return value === 'top' || value === 'bottom' ? value : 'middle'
+})
 // 编辑中直接读取 ProseMirror 的光标状态；非编辑态回退到节点样式。
 const activeBold = computed(() => (props.format ? props.format.bold : props.node.bold))
 const activeItalic = computed(() => (props.format ? props.format.italic : props.node.italic))
@@ -172,33 +191,45 @@ onBeforeUnmount(() => {
     <span class="fmt-sep"></span>
 
     <div class="fmt-size">
-      <button :title="t('减小字号')" :aria-label="t('减小字号')" @mousedown.prevent @click="changeSize(-1)">−</button>
+      <button :title="t('减小字号')" :aria-label="t('减小字号')" @pointerdown.prevent="pressStep($event, () => changeSize(-1))" @click="clickStep($event, () => changeSize(-1))">−</button>
       <span>{{ size }}</span>
-      <button :title="t('增大字号')" :aria-label="t('增大字号')" @mousedown.prevent @click="changeSize(1)">+</button>
+      <button :title="t('增大字号')" :aria-label="t('增大字号')" @pointerdown.prevent="pressStep($event, () => changeSize(1))" @click="clickStep($event, () => changeSize(1))">+</button>
     </div>
 
     <span class="fmt-sep"></span>
 
-    <template v-if="!hideAlign">
-      <div class="fmt-align">
+    <div class="fmt-align">
+      <button
+        v-for="item in aligns"
+        :key="item.value"
+        :class="{ active: activeAlign === item.value }"
+        :title="item.label"
+        :aria-label="item.label"
+        @mousedown.prevent
+        @click="apply('align', item.value)"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <path :d="item.path" />
+        </svg>
+      </button>
+      <template v-if="inTableCell">
+        <span class="fmt-sep"></span>
         <button
-          v-for="item in aligns"
+          v-for="item in valigns"
           :key="item.value"
-          :class="{ active: activeAlign === item.value }"
+          :class="{ active: activeValign === item.value }"
           :title="item.label"
           :aria-label="item.label"
           @mousedown.prevent
-          @click="apply('align', item.value)"
+          @click="apply('valign', item.value)"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
-            <path v-if="item.value === 'left'" d="M4 6h16M4 12h10M4 18h13" />
-            <path v-else-if="item.value === 'center'" d="M4 6h16M7 12h10M5.5 18h13" />
-            <path v-else d="M4 6h16M10 12h10M7 18h13" />
+            <path :d="item.path" />
           </svg>
         </button>
-      </div>
-      <span class="fmt-sep"></span>
-    </template>
+      </template>
+    </div>
+    <span class="fmt-sep"></span>
 
     <div class="fmt-swatches" :aria-label="t('文字颜色')">
       <span class="swatch-label">{{ t('字') }}</span>

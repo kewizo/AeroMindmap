@@ -29,6 +29,8 @@ export function createStyle() {
     // 该节点与父级之间的分支线样式：实线/虚线/点线，以及箭头（无/指向子节点/指向父节点/双向）。
     branchLine: 'solid',
     branchArrow: 'none',
+    // 节点文字的垂直对齐：文字在卡片内的上/中/下。
+    vAlign: 'middle',
     highlightRanges: [],
   }
 }
@@ -43,6 +45,10 @@ export function countTextLines(text) {
 
 export function isValidAlign(value) {
   return value === 'left' || value === 'center' || value === 'right'
+}
+
+export function isValidVAlign(value) {
+  return value === 'top' || value === 'middle' || value === 'bottom'
 }
 
 function escapeParagraphText(value) {
@@ -77,7 +83,14 @@ export function normalizeTable(table) {
       return value === 'left' || value === 'right' ? value : 'center'
     })
   )
-  return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns }
+  // 单元格垂直对齐（上/中/下），缺省居中，与历史数据的渲染行为一致。
+  const valigns = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => {
+      const value = table.valigns?.[r]?.[c]
+      return isValidVAlign(value) ? value : 'middle'
+    })
+  )
+  return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns, valigns }
 }
 
 export function normalizeParagraphs(list, fallbackAlign = 'center') {
@@ -183,6 +196,8 @@ export function createNode(text = '新主题', children = []) {
     table: null,
     link: '',
     note: '',
+    // 记录节点来源：'ul'/'ol' 由 Markdown 列表导入，导出时还原成列表。
+    listKind: null,
     children,
   }
 }
@@ -256,6 +271,7 @@ export function cloneNode(node) {
     table: normalizeTable(node.table),
     link: node.link || '',
     note: typeof node.note === 'string' ? node.note : '',
+    listKind: node.listKind === 'ol' ? 'ol' : node.listKind === 'ul' ? 'ul' : null,
     children: (node.children || []).map(cloneNode),
   }
 }
@@ -270,6 +286,7 @@ export function normalizeNode(node) {
   node.style.lineSpacing = Number(node.style.lineSpacing) || 0
   node.style.branchLine = normalizeBranchLine(node.style.branchLine)
   node.style.branchArrow = normalizeBranchArrow(node.style.branchArrow)
+  if (!isValidVAlign(node.style.vAlign)) node.style.vAlign = 'middle'
   if (typeof node.rich !== 'string') node.rich = ''
 
   const fallbackAlign = isValidAlign(node.style.align) ? node.style.align : 'center'
@@ -295,6 +312,7 @@ export function normalizeNode(node) {
   node.style.highlightRanges = normalizeHighlightRanges(node.style.highlightRanges, node.text.length)
   if (typeof node.link !== 'string') node.link = ''
   if (typeof node.note !== 'string') node.note = ''
+  node.listKind = node.listKind === 'ol' ? 'ol' : node.listKind === 'ul' ? 'ul' : null
   if (!node.image || typeof node.image !== 'object' || !node.image.src) node.image = null
   if (node.image && node.image.displayW !== undefined) {
     node.image.displayW = Math.max(24, Number(node.image.displayW) || 0)

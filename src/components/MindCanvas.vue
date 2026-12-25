@@ -12,6 +12,7 @@ import FormatBar from './FormatBar.vue'
 import NodeEditorOverlay from './NodeEditorOverlay.vue'
 import { editorActions, editorState } from '../editor/bridge'
 import { t } from '../i18n'
+import { openExternalLink } from '../utils/link'
 import { readKeyboardInset, readVisibleBottom } from '../utils/viewport'
 import {
   addChild,
@@ -48,6 +49,7 @@ import {
   setTableCellAlign,
   settings,
   state,
+  tableFocus,
   THEMES,
   toggleCollapse,
   undo,
@@ -70,8 +72,10 @@ const svg = ref(null)
 const sceneRef = ref(null)
 const editorRef = ref(null)
 const nodeEditorRef = ref(null)
-// 编辑浮层 DOM：键盘弹出后按它的实际位置决定画布需要上移多少。
-const editorEl = ref(null)
+// 编辑器在卡片列表里按节点渲染，用函数 ref 固定拿到当前活动实例。
+function setNodeEditor(instance) {
+  if (instance) nodeEditorRef.value = instance
+}
 // 键盘避让位移（CSS 像素）：直接平移画布视图，让节点与卡片一起进入可视区。
 let keyboardShift = 0
 let editorLiftRaf = 0
@@ -126,6 +130,8 @@ let suppressEditorBlur = false
 // 点击格式工具栏时短暂抑制失焦提交，避免工具栏交互被当成“退出编辑”。
 let toolbarInteracting = false
 let toolbarBlurTimer = 0
+// 工具面板打开期间挂起失焦提交：面板改动实时写回，关闭后焦点与选区还在原处。
+let panelHoldingEditing = false
 let renamePendingId = null
 let renameToken = 0
 const dragState = ref(null)
@@ -175,6 +181,32 @@ const formatBarAlign = computed(() => {
 const editingHighlightRanges = computed(
   () => findNode(state.editingId)?.node?.style?.highlightRanges || []
 )
+
+// 垂直对齐只对单元格有意义：格式栏根据「光标是否在表格单元格内」实时显示或隐藏整组按钮。
+const editorCell = reactive({ id: null, row: -1, col: -1 })
+const formatBarInTableCell = computed(
+  () => !!state.editingId && editorCell.id === state.editingId && editorCell.row >= 0
+)
+watch(
+  () => state.editingId,
+  () => {
+    editorCell.id = null
+    editorCell.row = -1
+    editorCell.col = -1
+  }
+)
+
+// 垂直对齐状态：表格里取光标所在单元格，普通节点取节点样式。
+const formatBarVAlign = computed(() => {
+  const node = state.editingId ? findNode(state.editingId)?.node : null
+  const table = node?.table
+  if (table && tableFocus.id === state.editingId) {
+    const value = table.valigns?.[tableFocus.row]?.[tableFocus.col]
+    return value === 'top' || value === 'bottom' ? value : 'middle'
+  }
+  const value = node?.style?.vAlign || editingNode.value?.vAlign
+  return value === 'top' || value === 'bottom' ? value : 'middle'
+})
 
 const editingNodeStyle = computed(() => {
   const node = editingNode.value
@@ -361,6 +393,14 @@ function cellLines(node, row, col) {
   return lines?.length ? lines : [{ segments: [], width: 0 }]
 }
 
+// 首行文本的垂直中心：统一取布局阶段按 valign 算好的 textOffsetY，
+// 卡片、SVG 回退表格与 PNG/PDF 导出因此共用同一套垂直对齐坐标。
+function cellTextOffsetY(node, row, col) {
+  const geom = node.table?.cellGeom?.[row]?.[col]
+  if (geom && Number.isFinite(geom.textOffsetY)) return geom.textOffsetY
+  return (node.table?.rowHeights?.[row] || 0) / 2
+}
+
 function cellLineTextWidth(line) {
   let total = 0
   for (const segment of line.segments) {
@@ -372,6 +412,14 @@ function cellLineTextWidth(line) {
     )
   }
   return total
+}
+
+// 下划线/删除线可以同时存在，SVG 的 text-decoration 支持空格拼接。
+function segmentDecoration(segment) {
+  const parts = []
+  if (segment?.underline) parts.push('underline')
+  if (segment?.strike) parts.push('line-through')
+  return parts.length ? parts.join(' ') : 'none'
 }
 
 function cellLineX(node, col, align, line) {
@@ -401,12 +449,52 @@ const cellEdit = ref(null)
 const cellText = ref('')
 const cellInputRef = ref(null)
 
+// 单元格输入框在卡片列表里，用函数 ref 固定拿到当前实例。
+function setCellInput(el) {
+  if (el) cellInputRef.value = el
+}
+
+/** 单元格可点：非编辑态下单元格不接管点击，只做整节点选中与拖动。 */
+function cardCellInteractive(node) {
+  return (
+    !state.readOnly &&
+    state.editingId === node.id &&
+    !dragState.value
+  )
+}
+
+function onCardCellPointerDown(event, node, row, col) {
+  if (!cardCellInteractive(node)) return
+  event.preventDefault()
+  event.stopPropagation()
+  openCellEdit(node, row, col)
+}
+
+/** 单元格编辑框沿用布局几何，直接盖在卡片里对应的格子上。 */
+function cardCellEditorStyle(node) {
+  const edit = cellEdit.value
+  if (!edit || edit.nodeId !== node.id) return {}
+  return {
+    left: `calc(50% + ${tableCellX(node, edit.col)}px)`,
+    top: `calc(50% + ${tableCellY(node, edit.row)}px)`,
+    width: `${node.table.colWidths[edit.col]}px`,
+    height: `${node.table.rowHeights[edit.row]}px`,
+    fontSize: `${CELL_TEXT_FONT}px`,
+    lineHeight: `${CELL_LINE_H}px`,
+    textAlign: cellAlignOf(node, edit.row, edit.col),
+  }
+}
+
 function openCellEdit(node, row, col) {
   if (state.readOnly || !node?.table) return
   if (state.editingId) commitEdit()
   cancelPendingRename()
   select(node.id)
   cellEdit.value = { nodeId: node.id, row, col }
+  // 记住最后落定的单元格：工具面板打开前会提交编辑，只能靠这里保留的坐标定位当前行/列。
+  tableFocus.id = node.id
+  tableFocus.row = row
+  tableFocus.col = col
   cellText.value = String(node.table.cells?.[row]?.[col] ?? '')
   nextTick(() => {
     cellInputRef.value?.focus()
@@ -414,25 +502,14 @@ function openCellEdit(node, row, col) {
   })
 }
 
-const cellEditorStyle = computed(() => {
-  const edit = cellEdit.value
-  if (!edit) return null
-  const node = layout.value.byId.get(edit.nodeId)
-  if (!node?.table) return null
-  return {
-    left: `${view.x + (node.x + tableCellX(node, edit.col)) * view.k}px`,
-    top: `${view.y + (node.y + tableCellY(node, edit.row)) * view.k}px`,
-    width: `${node.table.colWidths[edit.col] * view.k}px`,
-    height: `${node.table.rowHeights[edit.row] * view.k}px`,
-    fontSize: `${Math.max(9, 11 * view.k)}px`,
-    textAlign: cellAlignOf(node, edit.row, edit.col),
-  }
-})
-
 function commitCellEdit() {
   const edit = cellEdit.value
   if (!edit) return
   cellEdit.value = null
+  // 坐标保留给工具面板（当前行/当前列），不随编辑会话结束清空。
+  tableFocus.id = edit.nodeId
+  tableFocus.row = edit.row
+  tableFocus.col = edit.col
   setTableCell(edit.row, edit.col, cellText.value, edit.nodeId)
   cellText.value = ''
 }
@@ -457,57 +534,9 @@ function escapeAttr(value) {
   return escapeHtml(String(value ?? '')).replace(/"/g, '&quot;')
 }
 
-function inlineImageHtml(nodeId, image) {
-  const scale = view.k
-  return `<span class="inline-media inline-media-image" data-inline-media="image" data-node-id="${escapeAttr(nodeId)}" contenteditable="false"><img src="${escapeAttr(image.src)}" alt="" draggable="false" style="width:${image.w * scale}px;height:${image.h * scale}px"></span>`
-}
-
-function inlineTableHtml(nodeId, table) {
-  const scale = view.k
-  const fontSize = Math.max(8, Math.round(10 * scale))
-  let rows = ''
-  for (let r = 0; r < table.rows; r += 1) {
-    let cells = ''
-    for (let c = 0; c < table.cols; c += 1) {
-      const text = escapeHtml(String(table.cells?.[r]?.[c] ?? ''))
-      cells += `<td data-inline-cell="1" data-node-id="${escapeAttr(nodeId)}" data-row="${r}" data-col="${c}" style="width:${table.colWidths[c] * scale}px;height:${table.rowHeights[r] * scale}px;font-size:${fontSize}px">${text}</td>`
-    }
-    rows += `<tr>${cells}</tr>`
-  }
-  return `<span class="inline-media inline-media-table" data-inline-media="table" data-node-id="${escapeAttr(nodeId)}" contenteditable="false"><table style="width:${table.width * scale}px;height:${table.height * scale}px"><tbody>${rows}</tbody></table></span>`
-}
-
 function normalizeAlign(value, fallback = 'center') {
   if (value === 'left' || value === 'right' || value === 'center') return value
   return fallback === 'left' || fallback === 'right' ? fallback : 'center'
-}
-
-/**
- * 编辑态按 Word 段落模型渲染：每段一个块并独立设置 text-align。
- */
-function buildEditorHtml(node, record) {
-  const fallbackAlign = normalizeAlign(node?.style?.align)
-  const paragraphs =
-    Array.isArray(node.paragraphs) && node.paragraphs.length
-      ? node.paragraphs
-      : [{ text: node.text || '', align: fallbackAlign, html: '' }]
-  const blocks = paragraphs.map((paragraph, index) => {
-    const html = paragraph.html || escapeHtml(paragraph.text || '')
-    return `<div class="node-editor-paragraph" data-index="${index}" style="text-align:${normalizeAlign(
-      paragraph.align,
-      fallbackAlign
-    )}">${html || '<br>'}</div>`
-  })
-  const imageHtml = record?.image ? inlineImageHtml(node.id, record.image) : ''
-  const tableHtml = record?.table ? inlineTableHtml(node.id, record.table) : ''
-  const compact = (docSettings.value.layout || 'both') === 'bubble'
-  const media = []
-  if (imageHtml) media.push(`<div class="node-editor-media">${imageHtml}</div>`)
-  if (tableHtml) media.push(`<div class="node-editor-media">${tableHtml}</div>`)
-  const body = compact
-    ? `${blocks.join('')}${media.join('')}`
-    : `${imageHtml ? media[0] : ''}${blocks.join('')}${tableHtml ? media[media.length - 1] : ''}`
-  return body
 }
 
 // 把一个块内的换行拆成多段，用于提交时同步段落模型。
@@ -667,21 +696,17 @@ function deleteInlineMediaFallback(nodeId) {
   return true
 }
 
-function onEditorPointerDown(event) {
-  const cell = event.target?.closest?.('[data-inline-cell]')
-  if (!cell || !editorRef.value?.contains(cell)) return
-  const node = layout.value.byId.get(cell.dataset.nodeId)
-  if (!node?.table) return
-  event.preventDefault()
-  event.stopPropagation()
-  openCellEdit(node, Number(cell.dataset.row), Number(cell.dataset.col))
-}
-
 const tableDrag = ref(null)
 
 function startTableResize(event, node, edge, index = -1) {
   if (state.readOnly) return
   const source = findNode(node.id)?.node?.table
+  // 拖动分界线时把「当前行 / 当前列」同步到被拖的那一格，工具面板显示的数值与拖动一致。
+  if (source) {
+    tableFocus.id = node.id
+    if (edge === 'column' && index >= 0) tableFocus.col = Math.min(source.cols - 1, index)
+    if (edge === 'row' && index >= 0) tableFocus.row = Math.min(source.rows - 1, index)
+  }
   tableDrag.value = {
     id: node.id,
     edge,
@@ -757,52 +782,43 @@ function resizeTableByPointer(event) {
   }
 }
 
-const editorStyle = computed(() => {
-  const node = editingNode.value
-  if (!node) return null
-  const radius = (node.depth === 0 ? 16 : node.depth === 1 ? 13 : 11) * view.k
+// 编辑态直接长在节点卡片里：尺寸、字号、字距行距全部使用画布场景坐标，
+// 缩放交给卡片层统一的 transform，不再做任何 view.k 换算。
+function editorPads(node) {
   const hasMedia = !!(node.image || node.table)
-  const textBlock = hasMedia ? node.textBlocks?.[0] : null
-  const lineHeight = Math.round(node.fontSize * node.lineSpacing)
-  // 有图片/表格时，编辑层覆盖文字与表格（图片仍由 SVG 显示），表格在 Tiptap 内直接编辑。
-  const textCenterY = textBlock ? node.y + (textBlock.textOffsetY || 0) : node.y
-  const textHeight = textBlock
-    ? Math.max(1, textBlock.lines.length) * node.lineHeight
-    : Math.max(lineHeight, node.lineHeight || lineHeight)
-  const textTop = hasMedia ? textCenterY - textHeight / 2 : node.y - node.h / 2
-  const tableBottom = node.table
-    ? node.y + node.table.y + node.table.height
-    : textTop + textHeight
-  const boxTop = hasMedia ? textTop : node.y - node.h / 2
-  const boxBottom = hasMedia ? Math.max(textTop + textHeight, tableBottom) : node.y + node.h / 2
-  const boxCenterY = (boxTop + boxBottom) / 2
-  const boxHeight = boxBottom - boxTop
-  return {
-    left: `${view.x + node.x * view.k}px`,
-    top: `${view.y + boxCenterY * view.k}px`,
-    width: `${cardW(node) * view.k}px`,
-    maxWidth: 'none',
-    minHeight: `${boxHeight * view.k}px`,
-    boxSizing: 'border-box',
-    transform: 'translate(-50%, -50%)',
-    padding: hasMedia
-      ? `0 ${NODE_PAD_X * view.k}px`
-      : `${NODE_PAD_Y * view.k}px ${NODE_PAD_X * view.k}px`,
-    fontSize: `${node.fontSize * view.k}px`,
-    '--node-table-font-size': `${11 * view.k}px`,
-    borderRadius: `${Math.max(6, radius)}px`,
-    background: 'transparent',
-    color: nodeTextColor(node),
-    textAlign: normalizeAlign(node.align),
+  return { x: NODE_PAD_X, y: hasMedia ? 0 : NODE_PAD_Y }
+}
+
+function cardEditorStyle(node) {
+  const pads = editorPads(node)
+  const hasMedia = !!(node.image || node.table)
+  const style = {
+    padding: `${pads.y}px ${pads.x}px`,
+    fontSize: `${node.fontSize}px`,
+    lineHeight: `${node.lineHeight}px`,
+    letterSpacing: `${node.letterSpacing}px`,
     fontWeight: node.bold ? 700 : 500,
     fontStyle: node.italic ? 'italic' : 'normal',
     textDecoration: node.underline ? 'underline' : 'none',
-    letterSpacing: `${node.letterSpacing * view.k}px`,
-    lineHeight: `${Math.round(node.fontSize * node.lineSpacing) * view.k}px`,
-    border: 'none',
-    boxShadow: 'none',
+    color: nodeTextColor(node),
+    textAlign: normalizeAlign(node.align),
+    '--node-table-font-size': `${CELL_TEXT_FONT}px`,
   }
-})
+  if (hasMedia) {
+    // 有图片/表格时，编辑内容从第一个文本块的顶端开始，编辑前后文字位置不跳。
+    const block = node.textBlocks?.[0]
+    const lines = Math.max(1, block?.lines?.length || 1)
+    const top = (block?.textOffsetY || 0) - (lines * node.lineHeight) / 2
+    style.top = `calc(50% + ${top}px)`
+    style.bottom = 'auto'
+    style.left = '0'
+    style.right = '0'
+    style.justifyContent = 'flex-start'
+  } else {
+    style.justifyContent = 'center'
+  }
+  return style
+}
 
 /* ------------------------------ 键盘避让 ------------------------------ */
 
@@ -830,10 +846,15 @@ function restoreKeyboardShift() {
   keyboardShift = 0
 }
 
+// 编辑中的卡片：键盘避让直接量它的真实位置（已含视图变换）。
+function editingCardEl() {
+  return wrap.value?.querySelector?.('.node-card.is-editing') || null
+}
+
 function measureEditorLift() {
   editorLiftRaf = 0
   const node = editingNode.value
-  const el = editorEl.value
+  const el = editingCardEl()
   if (!node || !el || typeof window === 'undefined') {
     restoreKeyboardShift()
     return
@@ -930,13 +951,13 @@ function cardW(node) {
   if (settings.wrapLines !== false) return node.w
   if (!editorAutoGrow.value) return node.w
   // 编辑内容宽度 + 左右内边距，保证文字不会压到卡片边缘。
-  return Math.max(node.w, editorBox.value.w / (view.k || 1) + NODE_PAD_X * 2)
+  return Math.max(node.w, editorBox.value.w + editorPads(node).x * 2)
 }
 
 function cardH(node) {
   if (state.editingId !== node.id) return node.h
   if (!editorAutoGrow.value) return node.h
-  return Math.max(node.h, editorBox.value.h / (view.k || 1) + NODE_PAD_Y * 2)
+  return Math.max(node.h, editorBox.value.h + editorPads(node).y * 2)
 }
 
 function toggleSide(node) {
@@ -977,14 +998,15 @@ function rectStyle(node) {
     style = {
       ...base,
       fill: node.bg || branch,
-      stroke: node.bg || branch,
+      // 描边不能跟着填充走：自定义底色后仍要保留分支色描边，否则整块看起来没有边框
+      stroke: branch,
       strokeWidth: 1.5,
     }
   } else {
     style = {
       ...base,
       fill: node.bg || 'var(--node-fill)',
-      stroke: node.bg || branch || 'var(--node-border)',
+      stroke: branch || 'var(--node-border)',
       strokeWidth: 1.3,
     }
   }
@@ -1067,8 +1089,171 @@ function sceneTransform(next) {
   return `translate(${next.x} ${next.y}) scale(${next.k})`
 }
 
+/* --------------------------- 只读态 DOM 节点卡片 --------------------------- */
+// 节点文字改由 DOM 卡片渲染（位置/尺寸/换行/对齐全部消费 layout 结果），
+// SVG 只保留分支线、关联线与媒体；缩放仍是容器单层 transform。
+// 回退开关：置 false 即恢复旧的 SVG 节点渲染。
+const useDomCards = ref(true)
+const cardLayerRef = ref(null)
+
+function domCard(node) {
+  // 文字、图片、表格都由同一张 DOM 卡片渲染，编辑态直接在这张卡片里原地接管。
+  return useDomCards.value && !!node
+}
+
+function cardStyle(node) {
+  const style = rectStyle(node)
+  return {
+    left: `${node.x}px`,
+    top: `${node.y}px`,
+    width: `${cardW(node)}px`,
+    height: `${cardH(node)}px`,
+    borderRadius: `${style.rx}px`,
+    background: style.fill,
+    border: style.strokeWidth ? `${style.strokeWidth}px solid ${style.stroke}` : 'none',
+    boxShadow:
+      node.depth === 0
+        ? '0 8px 18px -10px rgba(24, 35, 78, 0.45)'
+        : '0 2px 6px -3px rgba(24, 35, 78, 0.18)',
+  }
+}
+
+// 图片与表格沿用布局阶段算好的几何（与导出一致），直接按节点中心坐标绝对定位。
+function cardImageStyle(node) {
+  return {
+    left: `calc(50% + ${node.image.x}px)`,
+    top: `calc(50% + ${node.image.y}px)`,
+    width: `${node.image.w}px`,
+    height: `${node.image.h}px`,
+  }
+}
+
+function cardTableStyle(node) {
+  return {
+    left: `calc(50% + ${node.table.x}px)`,
+    top: `calc(50% + ${node.table.y}px)`,
+    width: `${node.table.width}px`,
+    height: `${node.table.height}px`,
+  }
+}
+
+function cardTableCellStyle(node, row, col) {
+  const textOffsetY = cellTextOffsetY(node, row, col)
+  return {
+    left: `${tableCellX(node, col) - node.table.x}px`,
+    top: `${tableCellY(node, row) - node.table.y}px`,
+    width: `${node.table.colWidths[col]}px`,
+    height: `${node.table.rowHeights[row]}px`,
+    fontSize: `${CELL_TEXT_FONT}px`,
+    lineHeight: `${CELL_LINE_H}px`,
+    textAlign: cellAlignOf(node, row, col),
+    // 垂直对齐直接落到布局给出的首行中心：用上内边距定位，
+    // 不再依赖 flex 的剩余空间分配（内容高度逼近或超过可用高度时它会把位移吃掉）。
+    justifyContent: 'flex-start',
+    paddingTop: `${Math.round(textOffsetY - CELL_LINE_H / 2)}px`,
+    paddingBottom: '0px',
+  }
+}
+
+function cardCellLineStyle() {
+  return { height: `${CELL_LINE_H}px`, lineHeight: `${CELL_LINE_H}px` }
+}
+
+/**
+ * 表格分界线的命中区。卡片层在 SVG 之上且表格选中时是 pointer-events: auto，
+ * 所以 SVG 里的那组透明矩形收不到按下事件，必须在卡片层再放一份，位置取布局几何。
+ */
+function cardDividerStyle(node, edge, index) {
+  if (edge === 'column') {
+    const x = tableCellX(node, index) + node.table.colWidths[index]
+    return {
+      left: `calc(50% + ${x - 4}px)`,
+      top: `calc(50% + ${node.table.y}px)`,
+      width: '8px',
+      height: `${node.table.height}px`,
+    }
+  }
+  const y = tableCellY(node, index) + node.table.rowHeights[index]
+  return {
+    left: `calc(50% + ${node.table.x}px)`,
+    top: `calc(50% + ${y - 4}px)`,
+    width: `${node.table.width}px`,
+    height: '8px',
+  }
+}
+
+function cardCellSegmentStyle(segment) {  const style = {
+    fontSize: `${segment.fontSize || CELL_TEXT_FONT}px`,
+    fontWeight: segment.bold ? 700 : 500,
+    fontStyle: segment.italic ? 'italic' : 'normal',
+    color: segment.color || 'var(--node-text)',
+  }
+  const decoration = segmentDecoration(segment)
+  if (decoration !== 'none') style.textDecoration = decoration
+  if (segment.highlight) style.backgroundColor = 'rgba(253, 224, 71, 0.78)'
+  return style
+}
+
+// 文本块按布局给出的段落中心（textOffsetY）定位，块内换行/对齐直接用 layout 结果。
+function cardTextStyle(node, block) {
+  const offset = block?.textOffsetY || 0
+  return {
+    top: `calc(50% + ${offset}px)`,
+    bottom: 'auto',
+    left: '0',
+    right: '0',
+    height: 'auto',
+    transform: 'translateY(-50%)',
+    padding: `${NODE_PAD_Y}px ${NODE_PAD_X}px`,
+    fontSize: `${node.fontSize}px`,
+    lineHeight: `${node.lineHeight}px`,
+    letterSpacing: `${node.letterSpacing}px`,
+    fontWeight: node.bold ? 700 : 500,
+    fontStyle: node.italic ? 'italic' : 'normal',
+    textDecoration: node.underline ? 'underline' : 'none',
+    color: nodeTextColor(node),
+  }
+}
+
+function cardLineStyle(node, line) {
+  return { height: `${node.lineHeight}px`, textAlign: lineAlignOf(node, line) }
+}
+
+// 链接徽标贴在卡片右上角，位置与 SVG 版本一致（距右边/上边 11px）。
+function cardLinkStyle(node) {
+  return {
+    color: node.depth === 0 ? 'var(--primary)' : branchColor(node) || 'var(--node-text)',
+  }
+}
+
+/** 点徽标直接打开节点链接：只读、编辑态都能点，不触发选中/拖动/双击编辑。 */
+function openNodeLink(node) {
+  const link = findNode(node.id)?.node?.link || node.link
+  if (link) openExternalLink(link)
+}
+
+function cardSegmentStyle(node, segment) {
+  const style = {
+    fontSize: `${segment.fontSize || node.fontSize}px`,
+    fontWeight: segment.bold ? 700 : 500,
+    fontStyle: segment.italic ? 'italic' : 'normal',
+    color: segment.hl && node.depth <= 1 ? 'var(--node-text)' : segmentColor(node, segment),
+  }
+  const decoration = segmentDecoration(segment)
+  if (decoration !== 'none') style.textDecoration = decoration
+  if (segment.hl) style.backgroundColor = 'rgba(253, 224, 71, 0.78)'
+  return style
+}
+
+/** 卡片层与 SVG 场景共用同一套 translate/scale，保证两层严格对齐。 */
+function cardTransform(next) {
+  return `translate(${next.x}px, ${next.y}px) scale(${next.k})`
+}
+
 function paintScene(next) {
   sceneRef.value?.setAttribute('transform', sceneTransform(next))
+  const layer = cardLayerRef.value
+  if (layer) layer.style.transform = cardTransform(next)
 }
 
 /** 手势过程中只更新外层 transform，不触发 Vue 重渲染；每帧最多绘制一次。 */
@@ -1088,33 +1273,9 @@ function applyTransientView(next) {
   transientRaf = requestAnimationFrame(() => {
     transientRaf = 0
     if (!transientView) return
+    // 编辑态内容长在卡片层里，跟随同一套 transform，无需额外补偿。
     paintScene(transientView)
-    // 编辑态下把编辑浮层一起跟着位移/缩放，保持可见且不触发 blur。
-    syncEditingOverlay(transientView)
   })
-}
-
-/** 编辑浮层跟随临时视图变换，避免手势中编辑框被隐藏或与节点脱节。 */
-function syncEditingOverlay(next) {
-  const el = editorEl.value
-  if (!gestureEditing || !el) return
-  const baseK = view.k || 1
-  const factor = (next.k || baseK) / baseK
-  const baseX = next.x - factor * view.x
-  const baseY = next.y - factor * view.y
-  const left = Number.parseFloat(el.style.left) || 0
-  const top = Number.parseFloat(el.style.top) || 0
-  el.style.transformOrigin = '0 0'
-  el.style.transform = `translate(${baseX + (factor - 1) * left}px, ${
-    baseY + (factor - 1) * top
-  }px) scale(${factor})`
-}
-
-function resetEditingOverlayTransform() {
-  const el = editorEl.value
-  if (!el) return
-  el.style.transform = ''
-  el.style.transformOrigin = ''
 }
 
 /** 手势结束：把临时视图一次性写回响应式状态，渲染结果与临时值完全一致，不会跳变。 */
@@ -1127,7 +1288,6 @@ function commitTransientView() {
     cancelAnimationFrame(transientRaf)
     transientRaf = 0
   }
-  resetEditingOverlayTransform()
   if (!transientView) return
   const next = transientView
   transientView = null
@@ -1152,7 +1312,6 @@ function cancelTransientView() {
     cancelAnimationFrame(transientRaf)
     transientRaf = 0
   }
-  resetEditingOverlayTransform()
   transientView = null
   viewTransient = false
   wrap.value?.classList.remove('view-gesturing')
@@ -1613,9 +1772,17 @@ function finishNodeDrag(cancelled = false) {
 const dragGhostStyle = computed(() => {
   const drag = dragState.value
   if (!drag) return {}
+  const node = drag.node
+  const style = cardStyle(node)
   return {
-    transform: `translate(${drag.x}px, ${drag.y}px)`,
-    transition: drag.flying ? 'transform 160ms cubic-bezier(0.22, 0.61, 0.36, 1)' : 'none',
+    ...style,
+    left: `${drag.x}px`,
+    top: `${drag.y}px`,
+    width: `${node.w}px`,
+    height: `${node.h}px`,
+    transition: drag.flying
+      ? 'left 160ms cubic-bezier(0.22, 0.61, 0.36, 1), top 160ms cubic-bezier(0.22, 0.61, 0.36, 1)'
+      : 'none',
   }
 })
 
@@ -2038,7 +2205,6 @@ function onPointerUp(event) {
     panState = null
     if (gestureEditing) {
       lastEditingGestureEndAt = performance.now()
-      resetEditingOverlayTransform()
       // 兜底：编辑器没被成功 focus 时也要解除 blur 保护，避免之后无法正常提交。
       setTimeout(() => {
         suppressEditorBlur = false
@@ -2265,6 +2431,27 @@ function onEditorModelUpdate(payload) {
   setNodeEditorLive(state.editingId, payload.paragraphs, payload.highlightRanges, payload.table)
 }
 
+/**
+ * 编辑态光标所在单元格：工具面板的「当前行/列」与对齐按钮高亮都读 tableFocus，
+ * 所以光标一动就写回，面板打开时显示的才是光标真正停留的那一格。
+ */
+function onEditorCell(cell) {
+  if (!state.editingId) return
+  if (!cell) {
+    // 光标移出单元格：立刻收起格式栏的垂直对齐组与面板的“当前行/列”跟随。
+    editorCell.id = null
+    editorCell.row = -1
+    editorCell.col = -1
+    return
+  }
+  editorCell.id = state.editingId
+  editorCell.row = cell.row
+  editorCell.col = cell.col
+  tableFocus.id = state.editingId
+  tableFocus.row = cell.row
+  tableFocus.col = cell.col
+}
+
 function onEditorMeasure({ w, h, user }) {
   if (!state.editingId) return
   editorBox.value = { w, h }
@@ -2288,7 +2475,7 @@ function applyParagraphAlignToDom(index, value) {
 }
 
 function onEditorBlur() {
-  if (suppressEditorBlur || toolbarInteracting) return
+  if (suppressEditorBlur || toolbarInteracting || panelHoldingEditing) return
   // 手势进行中/刚结束时浏览器可能强制 blur（触控、指针捕获、重排），
   // 这种 blur 不代表用户离开编辑器：不提交，立刻把焦点和选区还回去。
   if (
@@ -2321,6 +2508,24 @@ function keepEditingForToolbar() {
   toolbarBlurTimer = setTimeout(() => {
     toolbarInteracting = false
   }, 400)
+}
+
+/**
+ * 工具面板打开/关闭时切换「保持编辑」：
+ * 打开期间失焦不提交，面板里的行高列宽、对齐、增删行列直接写在节点上；
+ * 关闭时把焦点与选区还给编辑器。
+ */
+function holdEditingForPanel(hold) {
+  panelHoldingEditing = !!hold
+  if (!panelHoldingEditing) restoreEditingFocus()
+}
+
+/** 面板改了表格后，把节点上的同一份表格推回编辑器，避免编辑器用旧表格覆盖。 */
+function refreshEditingTable() {
+  const id = state.editingId
+  if (!id) return
+  const table = findNode(id)?.node?.table || null
+  nodeEditorRef.value?.refreshTable?.(table)
 }
 
 // 拖动/平移结束后把焦点还给编辑器；focus 本身保持原选区，不会把光标挪到末尾。
@@ -2618,6 +2823,26 @@ function applyFormat({ type, value }) {
   const node = getSelected()
   if (!node) return
 
+  // 垂直对齐：表格里作用于光标单元格（写单元格属性，选区不丢），
+  // 普通节点写进节点样式，布局、卡片与导出共用同一份结果。
+  if (type === 'valign') {
+    if (
+      state.editingId &&
+      editorState.active &&
+      findNode(state.editingId)?.node?.table &&
+      tableFocus.id === state.editingId
+    ) {
+      editorActions.setCellVAlign?.(value)
+      return
+    }
+    if (state.editingId) {
+      applyEditingNodeStyle({ vAlign: value })
+      return
+    }
+    updateNodeStyle({ vAlign: value })
+    return
+  }
+
   // 编辑态：所有行内格式交给 ProseMirror，工具栏状态也由它回读。
   if (state.editingId && editorState.active) {
     if (type === 'size') {
@@ -2832,26 +3057,17 @@ function visibleRecordFor(id) {
   return null
 }
 
-// 编辑中调整字间距/行间距或字号时，直接把最新排版写到编辑层，避免看起来没有马上生效。
-function syncEditorTypography() {
-  const node = editingNode.value
-  const el = editorEl.value
-  if (!node || !el) return
-  const content = el.querySelector('.ProseMirror')
-  if (!content) return
-  content.style.letterSpacing = `${node.letterSpacing * view.k}px`
-  content.style.lineHeight = `${Math.round(node.fontSize * node.lineSpacing) * view.k}px`
-}
-
+// 编辑中调整字间距/行间距或字号时，排版由卡片内联样式直接驱动；
+// 这里只需要同步表格换算系数，并重新判断键盘避让。
 watch(
   () => {
     const node = editingNode.value
     if (!node) return ''
-    return `${state.editingId}|${node.fontSize}|${node.letterSpacing}|${node.lineSpacing}|${view.k}`
+    return `${state.editingId}|${view.k}|${node.fontSize}|${node.letterSpacing}|${node.lineSpacing}`
   },
   () =>
     nextTick(() => {
-      syncEditorTypography()
+      nodeEditorRef.value?.setScale?.(view.k)
       scheduleEditorLift()
     })
 )
@@ -2874,6 +3090,8 @@ onMounted(() => {
   editorActions.commitEditing = commitEdit
   editorActions.keepEditing = keepEditingForToolbar
   editorActions.applyNodeStyle = applyEditingNodeStyle
+  editorActions.holdEditing = holdEditingForPanel
+  editorActions.refreshTable = refreshEditingTable
   paintScene(view)
   requestAnimationFrame(() => fitView())
 })
@@ -2882,6 +3100,8 @@ onBeforeUnmount(() => {
   if (editorActions.commitEditing === commitEdit) editorActions.commitEditing = null
   if (editorActions.keepEditing === keepEditingForToolbar) editorActions.keepEditing = null
   if (editorActions.applyNodeStyle === applyEditingNodeStyle) editorActions.applyNodeStyle = null
+  if (editorActions.holdEditing === holdEditingForPanel) editorActions.holdEditing = null
+  if (editorActions.refreshTable === refreshEditingTable) editorActions.refreshTable = null
   clearTimeout(toolbarBlurTimer)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('orientationchange', handleResizeFit)
@@ -3057,20 +3277,24 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             :width="cardW(node)"
             :height="cardH(node)"
             :rx="rectStyle(node).rx"
-            :fill="rectStyle(node).fill"
+            :fill="domCard(node) ? 'transparent' : rectStyle(node).fill"
             :stroke="
-              state.editingId === node.id
-                ? node.depth === 0
-                  ? theme.primary2
-                  : theme.primary
-                : rectStyle(node).stroke
+              domCard(node)
+                ? 'none'
+                : state.editingId === node.id
+                  ? node.depth === 0
+                    ? theme.primary2
+                    : theme.primary
+                  : rectStyle(node).stroke
             "
-            :stroke-width="state.editingId === node.id ? 2 : rectStyle(node).strokeWidth"
-            :filter="rectStyle(node).filter"
+            :stroke-width="
+              domCard(node) ? 0 : state.editingId === node.id ? 2 : rectStyle(node).strokeWidth
+            "
+            :filter="domCard(node) ? null : rectStyle(node).filter"
           />
 
           <image
-            v-if="node.image"
+            v-if="node.image && !domCard(node)"
             :href="node.image.src"
             :x="node.image.x"
             :y="node.image.y"
@@ -3080,7 +3304,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             @pointerdown="keepEditingForMedia"
           />
 
-          <template v-for="(block, blockIndex) in node.textBlocks" :key="`tb-${blockIndex}`">
+          <template v-if="!domCard(node)" v-for="(block, blockIndex) in node.textBlocks" :key="`tb-${blockIndex}`">
             <rect
               v-for="(item, itemIndex) in block.highlights"
               :key="`hl-${blockIndex}-${itemIndex}`"
@@ -3108,7 +3332,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                 :font-weight="segment.bold ? 700 : 500"
                 :font-style="segment.italic ? 'italic' : 'normal'"
                 :font-size="segment.fontSize || node.fontSize"
-                :text-decoration="segment.underline ? 'underline' : 'none'"
+                :text-decoration="segmentDecoration(segment)"
                 :fill="segment.hl && node.depth <= 1 ? 'var(--node-text)' : segmentColor(node, segment)"
               >
                 {{ segment.text }}
@@ -3122,6 +3346,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             :opacity="state.editingId === node.id ? 0 : 1"
             @pointerdown.capture="keepEditingForMedia"
           >
+            <template v-if="!domCard(node)">
             <rect
               :x="node.table.x"
               :y="node.table.y"
@@ -3154,9 +3379,8 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                     :x="cellLineX(node, colIndex, cellAlignOf(node, rowIndex, colIndex), line) + seg.x"
                     :y="
                       tableCellY(node, rowIndex) +
-                      node.table.rowHeights[rowIndex] / 2 +
-                      (lineIndex - (cellLines(node, rowIndex, colIndex).length - 1) / 2) *
-                        CELL_LINE_H -
+                      cellTextOffsetY(node, rowIndex, colIndex) +
+                      lineIndex * CELL_LINE_H -
                       5
                     "
                     :width="seg.width"
@@ -3169,9 +3393,8 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                     :x="cellLineX(node, colIndex, cellAlignOf(node, rowIndex, colIndex), line)"
                     :y="
                       tableCellY(node, rowIndex) +
-                      node.table.rowHeights[rowIndex] / 2 +
-                      (lineIndex - (cellLines(node, rowIndex, colIndex).length - 1) / 2) *
-                        CELL_LINE_H
+                      cellTextOffsetY(node, rowIndex, colIndex) +
+                      lineIndex * CELL_LINE_H
                     "
                     xml:space="preserve"
                     text-anchor="start"
@@ -3186,12 +3409,13 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
                       :font-weight="seg.bold ? 700 : 500"
                       :font-style="seg.italic ? 'italic' : 'normal'"
                       :font-size="seg.fontSize || CELL_TEXT_FONT"
-                      :text-decoration="seg.underline ? 'underline' : 'none'"
+                      :text-decoration="segmentDecoration(seg)"
                       :fill="seg.color || 'var(--node-text)'"
                     >{{ seg.text }}</tspan>
                   </text>
                 </template>
               </template>
+            </template>
             </template>
             <g v-if="node.id === state.selectedId">
               <rect
@@ -3238,7 +3462,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           </g>
 
           <g
-            v-if="node.link"
+            v-if="node.link && !domCard(node)"
             class="node-link"
             :transform="`translate(${node.w / 2 - 11} ${-node.h / 2 + 11})`"
           >
@@ -3313,69 +3537,193 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
             </g>
           </template>
         </g>
-
-        <g
-          v-if="dragState"
-          class="drag-ghost"
-          :class="{
-            flying: dragState.flying,
-            snapped: !!dragState.hover?.snapped && !dragState.flying,
-          }"
-          :style="dragGhostStyle"
-          pointer-events="none"
-        >
-          <g class="ghost-body">
-          <rect
-            :x="-dragState.node.w / 2 - 5"
-            :y="-dragState.node.h / 2 - 5"
-            :width="dragState.node.w + 10"
-            :height="dragState.node.h + 10"
-            :rx="dragState.node.depth === 0 ? 18 : 14"
-            fill="none"
-            stroke="var(--primary)"
-            stroke-width="2"
-            stroke-dasharray="7 5"
-            opacity="0.85"
-          />
-          <rect
-            :x="-dragState.node.w / 2"
-            :y="-dragState.node.h / 2"
-            :width="dragState.node.w"
-            :height="dragState.node.h"
-            :rx="dragState.node.depth === 0 ? 16 : 11"
-            :fill="
-              dragState.node.depth === 0
-                ? 'var(--primary)'
-                : dragState.node.depth === 1
-                  ? branchColor(dragState.node)
-                  : 'var(--node-fill)'
-            "
-            :stroke="
-              dragState.node.depth === 0
-                ? 'var(--primary)'
-                : branchColor(dragState.node) || 'var(--node-border)'
-            "
-            stroke-width="1.8"
-            opacity="0.95"
-            filter="url(#nodeShadow)"
-          />
-          <text
-            text-anchor="middle"
-            dominant-baseline="central"
-            :font-size="dragState.node.fontSize"
-            :fill="dragState.node.depth <= 1 ? '#FFFFFF' : 'var(--node-text)'"
-          >
-            {{ dragState.node.text }}
-          </text>
-          </g>
-        </g>
       </g>
     </svg>
 
+    <!-- 节点卡片层：文字、图片、表格与编辑态共用同一张卡片，缩放仍是单层 transform -->
+    <div ref="cardLayerRef" class="node-cards">
+      <template v-for="node in layout.nodes" :key="`card-${node.id}`">
+        <div
+          v-if="domCard(node)"
+          class="node-card"
+          :class="{
+            selected: node.id === state.selectedId,
+            'is-editing': state.editingId === node.id,
+            'is-blocked': dragState?.blocked?.has(node.id) && dragState.id !== node.id,
+            'is-dragging': dragState?.id === node.id,
+          }"
+          :style="cardStyle(node)"
+        >
+          <div
+            v-for="(block, blockIndex) in node.textBlocks"
+            :key="`card-text-${blockIndex}`"
+            class="node-card-text"
+            :style="cardTextStyle(node, block)"
+          >
+            <div
+              v-for="(line, lineIndex) in block.lines"
+              :key="lineIndex"
+              class="node-card-line"
+              :style="cardLineStyle(node, line)"
+            >
+              <span
+                v-for="(segment, segmentIndex) in line.segments"
+                :key="segmentIndex"
+                :style="cardSegmentStyle(node, segment)"
+              >{{ segment.text }}</span>
+            </div>
+          </div>
+
+          <img
+            v-if="node.image"
+            class="node-card-image"
+            :src="node.image.src"
+            alt=""
+            draggable="false"
+            :style="cardImageStyle(node)"
+          />
+
+          <div
+            v-if="node.table"
+            class="node-card-table"
+            :class="{ 'is-interactive': cardCellInteractive(node) }"
+            :style="cardTableStyle(node)"
+          >
+            <template v-for="(row, rowIndex) in node.table.cells" :key="`card-tr-${rowIndex}`">
+              <div
+                v-for="(cell, colIndex) in row"
+                :key="`card-td-${rowIndex}-${colIndex}`"
+                class="node-card-td"
+                :class="{
+                  'is-last-col': colIndex === node.table.cols - 1,
+                  'is-last-row': rowIndex === node.table.rows - 1,
+                }"
+                :style="cardTableCellStyle(node, rowIndex, colIndex)"
+                @pointerdown.stop="onCardCellPointerDown($event, node, rowIndex, colIndex)"
+              >
+                <div
+                  v-for="(line, lineIndex) in cellLines(node, rowIndex, colIndex)"
+                  :key="`card-cell-${lineIndex}`"
+                  class="node-card-cell-line"
+                  :style="cardCellLineStyle()"
+                >
+                  <span
+                    v-for="(seg, segIndex) in line.segments"
+                    :key="segIndex"
+                    :style="cardCellSegmentStyle(seg)"
+                  >{{ seg.text }}</span>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <!-- 列宽/行高分界线：卡片层在 SVG 之上，命中区必须跟着搬到卡片层 -->
+          <template v-if="node.table && cardCellInteractive(node)">
+            <div
+              v-for="index in Math.max(0, node.table.cols - 1)"
+              :key="`card-col-split-${index}`"
+              class="node-card-divider is-col"
+              :style="cardDividerStyle(node, 'column', index - 1)"
+              @pointerdown.stop.prevent="startTableResize($event, node, 'column', index - 1)"
+            ></div>
+            <div
+              v-for="index in Math.max(0, node.table.rows - 1)"
+              :key="`card-row-split-${index}`"
+              class="node-card-divider is-row"
+              :style="cardDividerStyle(node, 'row', index - 1)"
+              @pointerdown.stop.prevent="startTableResize($event, node, 'row', index - 1)"
+            ></div>
+          </template>
+
+          <!-- 单元格就地编辑：几何直接取布局的列宽/行高，写回走 setTableCell -->
+          <textarea
+            v-if="cellEdit && cellEdit.nodeId === node.id"
+            :ref="setCellInput"
+            v-model="cellText"
+            class="node-card-cell-editor"
+            :style="cardCellEditorStyle(node)"
+            @keydown="onCellKeyDown"
+            @blur="onCellBlur"
+            @pointerdown.stop
+          ></textarea>
+
+          <!-- 链接徽标：卡片不透明，徽标必须由卡片自己画；只有它自己接管点击 -->
+          <button
+            v-if="node.link"
+            type="button"
+            class="node-card-link"
+            :style="cardLinkStyle(node)"
+            :title="t('打开链接')"
+            :aria-label="t('打开链接')"
+            @pointerdown.stop
+            @click.stop.prevent="openNodeLink(node)"
+          >
+            <svg viewBox="-7 -7 14 14" aria-hidden="true">
+              <circle r="7" fill="var(--node-fill)" stroke="var(--node-border)" />
+              <path
+                d="M-2.4 1.4l2.6-2.6M-1.4 -0.6a1.9 1.9 0 0 1 2.7 0M1.4 1.4a1.9 1.9 0 0 1-2.7 0"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+
+          <!-- 编辑态：同一张卡片内原地接管，尺寸/字号全部是场景坐标 -->
+          <div
+            v-if="state.editingId === node.id"
+            class="node-card-editor"
+            :style="cardEditorStyle(node)"
+          >
+            <NodeEditorOverlay
+              :ref="setNodeEditor"
+              @update="onEditorModelUpdate"
+              @measure="onEditorMeasure"
+              @commit="commitEdit"
+              @cancel="cancelEditing"
+              @blur="onEditorBlur"
+              @history="onEditorHistory"
+              @style="applyEditingNodeStyle"
+              @cell="onEditorCell"
+            />
+          </div>
+        </div>
+      </template>
+
+      <!-- 拖动幽灵：放在卡片层，避免被其它卡片盖住 -->
+      <div
+        v-if="dragState"
+        class="node-card node-card-ghost"
+        :style="dragGhostStyle"
+      >
+        <div
+          class="node-card-text"
+          :style="cardTextStyle(dragState.node, dragState.node.textBlocks?.[0])"
+        >
+          <div
+            v-for="(line, lineIndex) in dragState.node.lines"
+            :key="lineIndex"
+            class="node-card-line"
+            :style="cardLineStyle(dragState.node, line)"
+          >
+            <span
+              v-for="(segment, segmentIndex) in line.segments"
+              :key="segmentIndex"
+              :style="cardSegmentStyle(dragState.node, segment)"
+            >{{ segment.text }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 只在编辑态出现：仅选中节点时不弹格式栏，避免遮挡画布 -->
     <FormatBar
-      v-if="selectedNode && !state.readOnly"
-      :node="selectedNode"
+      v-if="editingNode && !state.readOnly"
+      :node="editingNode"
       :align="formatBarAlign"
+      :valign="formatBarVAlign"
+      :in-table-cell="formatBarInTableCell"
       :format="state.editingId ? editorState : null"
       @apply="applyFormat"
     />
@@ -3407,24 +3755,6 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
         {{ selectedRelationData?.style?.dashed ? t('改为实线') : t('改为虚线') }}
       </button>
       <button @click="deleteSelectedRelation">{{ t('删除关联线') }}</button>
-    </div>
-
-    <div
-      ref="editorEl"
-      class="node-editor"
-      :class="{ 'node-editor-idle': !editingNode }"
-      :style="editingNode ? editorStyle : null"
-    >
-      <NodeEditorOverlay
-        ref="nodeEditorRef"
-        @update="onEditorModelUpdate"
-        @measure="onEditorMeasure"
-        @commit="commitEdit"
-        @cancel="cancelEditing"
-        @blur="onEditorBlur"
-        @history="onEditorHistory"
-        @style="applyEditingNodeStyle"
-      />
     </div>
 
     <div v-if="menu.visible" class="node-menu-mask" @pointerdown.prevent="closeNodeMenu"></div>

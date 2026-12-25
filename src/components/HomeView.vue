@@ -22,6 +22,7 @@ import {
   duplicateFolder,
   folderItems,
   folderPath,
+  loadDocumentForExport,
   moveDocument,
   moveFolder,
   moveItems,
@@ -224,35 +225,82 @@ const helpSections = computed(() => [
       t('底部「文件 / 更多」切换主页功能。'),
       t('右上角「新建」可创建导图、大纲或文件夹。'),
       t('点击文件夹进入下一级；返回键或左上角返回上一级。'),
+      t('长按文件卡片进入多选，可批量移动或批量删除。'),
+      t('文件卡片菜单里的「导出」直接导出该文件，不会先打开导图。'),
+    ],
+  },
+  {
+    key: 'outline',
+    title: t('大纲工具栏'),
+    items: [
+      t('大纲顶部格式栏与导图一致：加粗、斜体、下划线、字号、对齐与文字颜色。'),
+      t('右侧九宫格是「插入与工具」菜单：「插入」展开插入表格 / 插入图片 / 插入链接三个次级项。'),
+      t('「表格工具」只在当前节点含表格时出现，「图片工具」只在含图片时出现，条件不满足的入口不会显示。'),
+      t('大纲的「表格工具」是精简版，只保留表格相关项：行数列数、当前行高与列宽、全部行高列宽与统一 / 混合、删除表格。'),
+      t('对齐按钮常驻顶部格式栏：水平左 / 中 / 右与垂直上 / 中 / 下，表格里作用于当前单元格，普通节点作用于节点文字。'),
+      t('「链接工具」只在当前节点有链接时出现，与导图工具面板里的链接区块是同一份。'),
     ],
   },
   {
     key: 'node',
-    title: t('导图节点'),
+    title: t('节点与编辑'),
     items: [
       t('单击节点：选中并居中显示。'),
-      t('双击节点：进入编辑状态；只读模式下第二次点击会解除只读。'),
-      t('双击判定窗口为 360ms，两下点击需在 360ms 内完成；节奏偏慢会按两次单击处理。'),
+      t('双击节点：就地进入编辑，编辑框就是节点本身，字号与位置不会跳动。'),
+      t('只在编辑状态显示上方格式栏；仅选中节点时不弹格式栏。'),
+      t('空格、行首缩进与换行都会原样保存；空节点也会保留。'),
       t('编辑态按住节点可拖动；按住后直接松开会打开节点菜单。'),
-      t('底部工具栏可新增节点、换行、荧光标记、收起分支和居中画布。'),
+      t('全局撤销 / 重做覆盖编辑、表格与样式修改。'),
+    ],
+  },
+  {
+    key: 'format',
+    title: t('文字格式'),
+    items: [
+      t('格式栏与底部「＋」面板可设置加粗、斜体、下划线、字号、文字颜色与节点背景。'),
+      t('字号、字间距、行间距、行高与列宽的 ＋/− 支持长按连续调整，松手即停，一次长按只记一条撤销。'),
+      t('对齐按段落生效，同一节点内可以逐行设置左 / 中 / 右。'),
+      t('文档设置里可关闭自动换行，让长文本按内容的单行宽度展示。'),
+    ],
+  },
+  {
+    key: 'table',
+    title: t('图片与表格'),
+    items: [
+      t('底部工具栏 ＋ 可插入图片或表格；图片宽度在工具面板里调整，导出时保持同一比例。'),
+      t('双击带表格的节点即可编辑单元格，点击单元格可原地改字。'),
+      t('工具面板可增减行数与列数，也能拖动表格分界线改列宽、行高，画布即时刷新。'),
+      t('「当前行 / 当前列」跟随最后点击的单元格；「统一」把整表刷成同一行高或列宽，「混合」时各行各列独立，只能逐项调整。'),
+      t('对齐按钮常驻顶部格式栏，水平（左 / 中 / 右）与垂直（上 / 中 / 下）都在：表格里作用于当前单元格，普通节点作用于节点文字。'),
+      t('编辑态打开工具面板不会退出编辑，行高列宽与增删行列实时生效，关闭面板后光标仍在原处。'),
+    ],
+  },
+  {
+    key: 'branch',
+    title: t('分支线与关联线'),
+    items: [
+      t('工具面板的「分支线」一行图标可切换实线 / 虚线 / 点线与箭头方向。'),
+      t('带链接的节点右上角有链接徽标，点它用浏览器打开（只读时也能点）；工具面板的「链接工具」可查看、修改、删除链接。'),
+      t('关联线支持颜色、实线与虚线，选中后可删除。'),
     ],
   },
   {
     key: 'gesture',
     title: t('手势与画布'),
     items: [
-      t('空白处拖动平移画布，双指捏合缩放。'),
+      t('空白处拖动平移画布，双指捏合缩放；手势期间不会退出编辑。'),
       t('只读模式下节点不可拖动，避免误操作。'),
-      t('双击空白画布会提交编辑并回到只读模式。'),
+      t('键盘弹出时会自动避让，光标始终留在可视区。'),
     ],
   },
   {
     key: 'io',
     title: t('导入与导出'),
     items: [
-      t('支持导入 Markdown、XMind 和 ZIP 压缩包。'),
+      t('支持导入 Markdown、XMind 和 ZIP 压缩包；Markdown 往返会保留层级、表格与行内格式。'),
       t('ZIP 会按包内目录还原文件夹，并跳过无法识别的文件。'),
-      t('文档菜单和文档设置中可导出或分享当前导图。'),
+      t('可导出 PNG（1x～10x）、PDF、XMind、Markdown 与纯文本。'),
+      t('画布、图片与表格和导出共用同一份排版结果，导出的位置、换行与对齐与所见一致。'),
     ],
   },
   {
@@ -346,7 +394,7 @@ const iconHelpItems = computed(() => [
     icons: [
       '<rect x="4" y="4" width="6.6" height="6.6" rx="1.8" /><rect x="13.4" y="4" width="6.6" height="6.6" rx="1.8" /><rect x="4" y="13.4" width="6.6" height="6.6" rx="1.8" /><rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.8" />',
     ],
-    text: t('图片 / 表格：调整选中节点的图片或表格。'),
+    text: t('插入与工具：插入表格 / 图片 / 链接，或打开表格、图片工具。'),
   },
   {
     icons: ['<circle cx="12" cy="12" r="8.5" /><path d="M8 12h8" />'],
@@ -679,6 +727,52 @@ function cancelDelete() {
   deleteError.value = ''
 }
 
+/* 多选批量删除：与单条删除共用一套确认弹窗与错误提示。 */
+const batchDeleteOpen = ref(false)
+const batchDeleting = ref(false)
+const batchDeleteError = ref('')
+
+const batchDeleteMessage = computed(() =>
+  t('已选 {n} 项将被永久删除，无法恢复；文件夹内的文件会一并删除。', {
+    n: selectedItems.value.length,
+  })
+)
+
+function deleteSelected() {
+  if (!selectedItems.value.length) return
+  batchDeleteError.value = ''
+  batchDeleteOpen.value = true
+}
+
+function cancelBatchDelete() {
+  if (batchDeleting.value) return
+  batchDeleteOpen.value = false
+  batchDeleteError.value = ''
+}
+
+async function confirmBatchDelete() {
+  if (batchDeleting.value) return
+  const targets = [...selectedItems.value]
+  if (!targets.length) {
+    batchDeleteOpen.value = false
+    return
+  }
+  batchDeleting.value = true
+  batchDeleteError.value = ''
+  try {
+    for (const item of targets) {
+      if (item.kind === 'folder') await removeFolder(item.id)
+      else await removeDocument(item.id)
+    }
+    batchDeleteOpen.value = false
+    exitSelection()
+  } catch (error) {
+    batchDeleteError.value = error?.message || t('删除失败，请重试')
+  } finally {
+    batchDeleting.value = false
+  }
+}
+
 function openItemMenu(event, item) {
   event.stopPropagation()
   const rect = event.currentTarget.getBoundingClientRect()
@@ -698,7 +792,8 @@ function closeMenu() {
 function exportItem(item) {
   closeMenu()
   if (!item || item.kind !== 'doc') return
-  openDocument(item.id)
+  // 文件列表里直接导出：只把文档装载进编辑数据，不切到导图页。
+  loadDocumentForExport(item.id)
   emit('open-export')
 }
 
@@ -748,12 +843,25 @@ async function onImportFile(event) {
   if (!file || importing.value) return
   importing.value = true
   importError.value = ''
+  importNotice.value = ''
   try {
     const text = await file.text()
     const fallback = file.name.replace(/\.md$/i, '').trim() || t('导入的导图')
-    const { title, root } = parseMarkdown(text, fallback)
+    const { title, root, warnings } = await parseMarkdown(text, fallback)
     showNewMenu.value = false
-    await createNewDocument(title, { root, folderId: state.folderId })
+    if (warnings?.length) {
+      // 有降级项时不直接打开文档，先展示一次提示，避免静默丢弃内容。
+      await createNewDocument(title, { root, folderId: state.folderId, open: false })
+      importReport.value = {
+        docs: 1,
+        folders: 0,
+        skipped: [],
+        notes: [`${file.name}：${warnings.join('；')}`],
+        error: '',
+      }
+    } else {
+      await createNewDocument(title, { root, folderId: state.folderId })
+    }
   } catch (error) {
     importError.value = error?.message || t('导入失败，请检查 Markdown 文件')
   } finally {
@@ -802,7 +910,7 @@ async function onZipFile(event) {
   if (!file || importing.value) return
   importing.value = true
   importError.value = ''
-  const report = { docs: 0, folders: 0, skipped: [], error: '' }
+  const report = { docs: 0, folders: 0, skipped: [], notes: [], error: '' }
   try {
     const zip = await JSZip.loadAsync(await file.arrayBuffer())
     const entries = Object.values(zip.files)
@@ -839,7 +947,8 @@ async function onZipFile(event) {
         if (lower.endsWith('.md')) {
           const text = await entry.async('string')
           const fallback = zipBaseName(fileName) || t('导入的导图')
-          const { title, root } = parseMarkdown(text, fallback)
+          const { title, root, warnings } = await parseMarkdown(text, fallback)
+          if (warnings?.length) report.notes.push(`${fileName}：${warnings.join('；')}`)
           await createNewDocument(title, { root, folderId, open: false })
         } else {
           const result = await parseXmindFile({
@@ -860,7 +969,7 @@ async function onZipFile(event) {
     importReport.value = report
   } catch (error) {
     showNewMenu.value = false
-    importReport.value = { docs: 0, folders: 0, skipped: [], error: error?.message || t('压缩包无法读取') }
+    importReport.value = { docs: 0, folders: 0, skipped: [], notes: [], error: error?.message || t('压缩包无法读取') }
   } finally {
     importing.value = false
   }
@@ -1693,7 +1802,19 @@ defineExpose({ handleBack })
           <div class="setting-row">
             <div class="row-text">
               <span>{{ t('渲染方式') }}</span>
-              <small>{{ t('自研 SVG') }}</small>
+              <small>{{ t('SVG 画布 + 卡片渲染，与导出同源') }}</small>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-text">
+              <span>{{ t('导入格式') }}</span>
+              <small>Markdown / XMind / ZIP</small>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-text">
+              <span>{{ t('导出格式') }}</span>
+              <small>PNG / PDF / XMind / Markdown / TXT</small>
             </div>
           </div>
         </div>
@@ -1709,6 +1830,13 @@ defineExpose({ handleBack })
         <path d="M12 10v6M9 13l3 3 3-3" />
       </svg>
       {{ t('移动到…') }}
+    </button>
+    <button class="new-doc-btn danger" @click="deleteSelected">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+        <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" />
+      </svg>
+      {{ t('删除') }}
     </button>
   </div>
 
@@ -1745,6 +1873,14 @@ defineExpose({ handleBack })
         <template v-else>
           <div class="import-report-summary">
             {{ t('成功导入') }} <strong>{{ importReport.docs }}</strong> {{ t('个文档、') }}<strong>{{ importReport.folders }}</strong> {{ t('个文件夹') }}
+          </div>
+          <div v-if="importReport.notes?.length" class="import-report-skipped">
+            <div class="settings-label">{{ t('导入提示') }}</div>
+            <ul class="import-report-list">
+              <li v-for="(note, index) in importReport.notes" :key="`note-${index}`">
+                <small>{{ note }}</small>
+              </li>
+            </ul>
           </div>
           <div v-if="importReport.skipped.length" class="import-report-skipped">
             <div class="settings-label">{{ t('跳过 {n} 项', { n: importReport.skipped.length }) }}</div>
@@ -1839,6 +1975,16 @@ defineExpose({ handleBack })
     :error="deleteError"
     @cancel="cancelDelete"
     @confirm="confirmDelete"
+  />
+
+  <ConfirmDialog
+    v-if="batchDeleteOpen"
+    :title="t('删除已选项目')"
+    :message="batchDeleteMessage"
+    :busy="batchDeleting"
+    :error="batchDeleteError"
+    @cancel="cancelBatchDelete"
+    @confirm="confirmBatchDelete"
   />
 
   <FolderExportSheet

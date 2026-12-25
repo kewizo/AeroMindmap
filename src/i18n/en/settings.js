@@ -160,8 +160,8 @@ export default {
   '{filename} 已生成并开始下载': '{filename} is ready and downloading',
 
   // NodeAdjustSheet
-  功能: 'Functions',
-  关闭功能面板: 'Close functions',
+  工具: 'Tools',
+  关闭工具面板: 'Close tools',
   分支线: 'Branch line',
   线型: 'Line style',
   实线: 'Solid',
@@ -192,6 +192,25 @@ export default {
   行高: 'Row height',
   减小行高: 'Decrease row height',
   增大行高: 'Increase row height',
+  当前行与当前列: 'Current row and column',
+  '第 {row} 行 · 第 {col} 列': 'Row {row} · Column {col}',
+  当前行高: 'Current row height',
+  当前列宽: 'Current column width',
+  减小当前行高: 'Decrease current row height',
+  增大当前行高: 'Increase current row height',
+  减小当前列宽: 'Decrease current column width',
+  增大当前列宽: 'Increase current column width',
+  全部行高: 'All row heights',
+  全部列宽: 'All column widths',
+  混合: 'Mixed',
+  整表尺寸: 'Table size mode',
+  顶端对齐: 'Align top',
+  垂直居中: 'Align middle',
+  底端对齐: 'Align bottom',
+  统一: 'Uniform',
+  统一为当前值: 'Unify to current values',
+  '把全部行高与列宽统一为当前值（行高 {row}px · 列宽 {col}px）？':
+    'Set every row height and column width to the current values (row {row}px · column {col}px)?',
   删除表格: 'Remove table',
 
   // ConfirmDialog

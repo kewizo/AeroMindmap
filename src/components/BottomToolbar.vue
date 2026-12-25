@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import NodeAdjustSheet from './NodeAdjustSheet.vue'
 import { t } from '../i18n'
+import { clickStep, pressStep } from '../utils/stepPress'
 import { editorActions, editorState } from '../editor/bridge'
 import {
   addChild,
@@ -77,17 +78,33 @@ const highlighted = computed(() =>
     : !!selected.value?.style?.highlightRanges?.length
 )
 
-// 只有内容确实分成多行（存在 hardBreak / 多段）时才让换行按钮高亮。
-const hasLineBreak = computed(() => (selected.value?.paragraphs?.length || 0) > 1)
 const canAdjust = computed(() => !!selected.value)
+// 换行按钮只要“按下时闪一下”：pointerdown.prevent 会抑制浏览器原生的 :active，
+// 所以用本地状态自己给按下反馈，松手/移出立刻恢复常态。
+const breakPressed = ref(false)
 
-// 打开功能面板前先落定编辑会话：否则画布仍显示编辑层里的旧表格，
-// 面板里的行高/列宽调整要等退出编辑后才看得到。
+function pressLineBreak(event) {
+  event?.preventDefault?.()
+  breakPressed.value = true
+  insertLineBreak(event)
+}
+
+function releaseLineBreak() {
+  breakPressed.value = false
+}
+
+// 打开工具面板不结束编辑：面板调整实时写回节点，关闭后光标与选区仍在原处。
 function openAdjust() {
   if (!canAdjust.value) return
-  editorActions.commitEditing?.()
+  editorActions.holdEditing?.(true)
   closeMore()
   adjustOpen.value = true
+}
+
+function closeAdjust() {
+  if (!adjustOpen.value) return
+  adjustOpen.value = false
+  editorActions.holdEditing?.(false)
 }
 
 function insertBreakIntoCell() {
@@ -261,7 +278,7 @@ watch(
     if (!readOnly) return
     closeMore()
     tablePickerOpen.value = false
-    adjustOpen.value = false
+    closeAdjust()
   }
 )
 
@@ -322,17 +339,17 @@ function removeLink() {
       <div class="more-row">
         <span>{{ t('字间距') }}</span>
         <div class="stepper">
-          <button :disabled="!selected" :aria-label="t('减小字间距')" @pointerdown.prevent @click="stepLetter(-1)">−</button>
+          <button :disabled="!selected" :aria-label="t('减小字间距')" @pointerdown.prevent="pressStep($event, () => stepLetter(-1))" @click="clickStep($event, () => stepLetter(-1))">−</button>
           <em>{{ letterSpacing }}</em>
-          <button :disabled="!selected" :aria-label="t('增大字间距')" @pointerdown.prevent @click="stepLetter(1)">+</button>
+          <button :disabled="!selected" :aria-label="t('增大字间距')" @pointerdown.prevent="pressStep($event, () => stepLetter(1))" @click="clickStep($event, () => stepLetter(1))">+</button>
         </div>
       </div>
       <div class="more-row">
         <span>{{ t('行间距') }}</span>
         <div class="stepper">
-          <button :disabled="!selected" :aria-label="t('减小行间距')" @pointerdown.prevent @click="stepLine(-0.1)">−</button>
+          <button :disabled="!selected" :aria-label="t('减小行间距')" @pointerdown.prevent="pressStep($event, () => stepLine(-0.1))" @click="clickStep($event, () => stepLine(-0.1))">−</button>
           <em>{{ lineSpacing.toFixed(1) }}</em>
-          <button :disabled="!selected" :aria-label="t('增大行间距')" @pointerdown.prevent @click="stepLine(0.1)">+</button>
+          <button :disabled="!selected" :aria-label="t('增大行间距')" @pointerdown.prevent="pressStep($event, () => stepLine(0.1))" @click="clickStep($event, () => stepLine(0.1))">+</button>
         </div>
       </div>
       <div class="more-sep"></div>
@@ -416,11 +433,14 @@ function removeLink() {
 
       <button
         class="tool-btn"
-        :class="{ active: hasLineBreak }"
+        :class="{ active: breakPressed }"
         :title="t('节点内换行')"
         :aria-label="t('节点内换行')"
         :disabled="state.readOnly || !selected"
-        @pointerdown.prevent="insertLineBreak"
+        @pointerdown.prevent="pressLineBreak"
+        @pointerup="releaseLineBreak"
+        @pointercancel="releaseLineBreak"
+        @pointerleave="releaseLineBreak"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M20 4v7a4 4 0 0 1-4 4H5" />
@@ -448,8 +468,8 @@ function removeLink() {
       <button
         class="tool-btn tool-char-btn"
         :class="{ active: canAdjust }"
-        :title="t('功能')"
-        :aria-label="t('功能')"
+        :title="t('工具')"
+        :aria-label="t('工具')"
         :disabled="state.readOnly || !canAdjust"
         @click="openAdjust"
       >
@@ -542,7 +562,7 @@ function removeLink() {
     </Teleport>
 
     <Teleport to=".app">
-      <NodeAdjustSheet v-if="adjustOpen" @close="adjustOpen = false" />
+      <NodeAdjustSheet v-if="adjustOpen" @close="closeAdjust" />
     </Teleport>
   </div>
 </template>

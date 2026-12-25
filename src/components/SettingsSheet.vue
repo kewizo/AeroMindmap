@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import LayoutPreview from './LayoutPreview.vue'
 import { LAYOUT_OPTIONS } from '../model/layoutPresets'
 import { t } from '../i18n'
+import { clickStep, pressStep } from '../utils/stepPress'
 import { getDocumentVersions, restoreDocumentVersion, settings, state } from '../store/mindmap'
 
 const emit = defineEmits(['close', 'export'])
@@ -192,13 +193,15 @@ const colorModeOptions = computed(() => [
                 <button
                   :disabled="(docSettings.hGap || 0) <= -12"
                   :aria-label="t('减小水平间距')"
-                  @click="stepGap('hGap', -4)"
+                  @pointerdown.prevent="pressStep($event, () => stepGap('hGap', -4), { batch: false })"
+                  @click="clickStep($event, () => stepGap('hGap', -4), { batch: false })"
                 >−</button>
                 <em>{{ docSettings.hGap || 0 }}px</em>
                 <button
                   :disabled="(docSettings.hGap || 0) >= 48"
                   :aria-label="t('增大水平间距')"
-                  @click="stepGap('hGap', 4)"
+                  @pointerdown.prevent="pressStep($event, () => stepGap('hGap', 4), { batch: false })"
+                  @click="clickStep($event, () => stepGap('hGap', 4), { batch: false })"
                 >+</button>
               </div>
             </div>
@@ -215,13 +218,15 @@ const colorModeOptions = computed(() => [
                 <button
                   :disabled="(docSettings.vGap || 0) <= -12"
                   :aria-label="t('减小垂直间距')"
-                  @click="stepGap('vGap', -4)"
+                  @pointerdown.prevent="pressStep($event, () => stepGap('vGap', -4), { batch: false })"
+                  @click="clickStep($event, () => stepGap('vGap', -4), { batch: false })"
                 >−</button>
                 <em>{{ docSettings.vGap || 0 }}px</em>
                 <button
                   :disabled="(docSettings.vGap || 0) >= 48"
                   :aria-label="t('增大垂直间距')"
-                  @click="stepGap('vGap', 4)"
+                  @pointerdown.prevent="pressStep($event, () => stepGap('vGap', 4), { batch: false })"
+                  @click="clickStep($event, () => stepGap('vGap', 4), { batch: false })"
                 >+</button>
               </div>
             </div>

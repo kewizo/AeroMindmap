@@ -5,6 +5,7 @@ import { parseRich, splitRichMedia } from './rich'
 export const CELL_TEXT_FONT = 11
 export const CELL_LINE_HEIGHT = 12
 export const CELL_PAD_X = 6
+export const CELL_PAD_Y = 4
 
 // 前 10 个为常用色，色相间隔大；其余按色相环顺序补足，尽量不循环。
 export const BRANCH_COLORS = [
@@ -234,6 +235,8 @@ function resolveBase(node, depth) {
       style.branchArrow === 'end' || style.branchArrow === 'start' || style.branchArrow === 'both'
         ? style.branchArrow
         : 'none',
+    // 节点文字的垂直对齐：上/中/下，参与排版与导出。
+    vAlign: style.vAlign === 'top' || style.vAlign === 'bottom' ? style.vAlign : 'middle',
     highlightRanges: style.highlightRanges,
   }
 }
@@ -250,6 +253,9 @@ function toRunItems(runs, base) {
       bold: base.bold || !!run.bold,
       italic: base.italic || !!run.italic,
       underline: base.underline || !!run.underline,
+      strike: !!run.strike,
+      code: !!run.code,
+      href: run.href || '',
       color: run.color || '',
       fontSize: Number.parseFloat(run.fontSize) || 0,
       start: offset,
@@ -280,6 +286,9 @@ function wrapRuns(runs, maxWidth, size, letterSpacing = 0, highlightRanges = [],
       bold: run.bold,
       italic: run.italic,
       underline: run.underline,
+      strike: !!run.strike,
+      code: !!run.code,
+      href: run.href || '',
       color: run.color || '',
       fontSize: runSize,
       hl,
@@ -1564,6 +1573,9 @@ export function computeLayout(root, options = {}) {
           const alignValue = node.table.aligns?.[row]?.[col]
           const align =
             alignValue === 'left' || alignValue === 'right' ? alignValue : 'center'
+          const valignValue = node.table.valigns?.[row]?.[col]
+          const valign =
+            valignValue === 'top' || valignValue === 'bottom' ? valignValue : 'middle'
           const runs = html
             ? buildRunsFromHtml(html, { bold: false, italic: false, underline: false })
             : plain
@@ -1573,7 +1585,7 @@ export function computeLayout(root, options = {}) {
                 )
               : []
           const maxWidth = Math.max(1, width - CELL_PAD_X * 2)
-          const maxLines = Math.max(1, Math.floor((height - 4) / CELL_LINE_HEIGHT))
+          const maxLines = Math.max(1, Math.floor((height - CELL_PAD_Y * 2) / CELL_LINE_HEIGHT))
           let lines = runs.length
             ? wrapRuns(runs, maxWidth, CELL_TEXT_FONT, 0, [], 0)
             : [{ segments: [], width: 0 }]
@@ -1605,7 +1617,16 @@ export function computeLayout(root, options = {}) {
             })
             line.textWidth = line.width
           })
-          return { width, height, align, lines }
+          // 首行文本的基线中心：画布（flex 布局）与 PNG/PDF（绘制坐标）都用它定位，
+          // 垂直对齐改成哪种都不会出现「画布上居中、导出后贴顶」。
+          const blockHeight = (lines.length - 1) * CELL_LINE_HEIGHT
+          const textOffsetY =
+            valign === 'top'
+              ? CELL_PAD_Y + CELL_LINE_HEIGHT / 2
+              : valign === 'bottom'
+                ? height - CELL_PAD_Y - CELL_LINE_HEIGHT / 2 - blockHeight
+                : height / 2 - blockHeight / 2
+          return { width, height, align, valign, textOffsetY, lines }
         })
       )
       return {
@@ -1617,6 +1638,7 @@ export function computeLayout(root, options = {}) {
         colWidths,
         rowHeights,
         aligns: node.table.aligns,
+        valigns: node.table.valigns,
         scale,
         width: colWidths.reduce((sum, value) => sum + value, 0),
         height: rowHeights.reduce((sum, value) => sum + value, 0),
@@ -1761,6 +1783,17 @@ export function computeLayout(root, options = {}) {
           cursor += block.data.height + blockGap
         }
       }
+    } else {
+      // 没有图片/表格时，文字块按节点样式的垂直对齐贴在卡片上沿/居中/下沿。
+      // 节点高度本就是文字撑出来的，所以按整块高度算可分配空间，
+      // 否则上/下两档只剩 1px 位移，看起来像没生效。
+      for (const block of content) {
+        if (block.type !== 'text') continue
+        const blockHeight = block.lines.length * lineHeight
+        const room = Math.max(0, height - blockHeight)
+        block.textOffsetY =
+          base.vAlign === 'top' ? -room / 2 : base.vAlign === 'bottom' ? room / 2 : 0
+      }
     }
 
     const textBlocks = []
@@ -1768,7 +1801,7 @@ export function computeLayout(root, options = {}) {
       if (block.type !== 'text') continue
       textBlocks.push({
         lines: block.lines,
-        textOffsetY: hasMedia ? block.textOffsetY : 0,
+        textOffsetY: block.textOffsetY || 0,
         highlights: collectHighlights(block.lines),
       })
     }
@@ -1830,6 +1863,7 @@ export function computeLayout(root, options = {}) {
       lineSpacing: size.base.lineSpacing,
       branchLine: size.base.branchLine,
       branchArrow: size.base.branchArrow,
+      vAlign: size.base.vAlign,
       highlights: size.highlights,
       textOffsetY: size.textOffsetY,
       image: size.image,

@@ -64,22 +64,179 @@ function layoutOptions(theme, doc = state.doc) {
   }
 }
 
-export function buildMarkdown(doc = state.doc) {
+function markdownInline(html, fallback) {
+  const value = richToMarkdown(html || '', fallback || '')
+  return value || fallback || ''
+}
+
+function markdownCell(table, row, col) {
+  const html = table.cellHtml?.[row]?.[col]
+  const text = table.cells?.[row]?.[col] || ''
+  return markdownInline(html, text)
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, '<br>')
+}
+
+function markdownTable(table) {
+  if (!table?.cells?.length) return []
+  const rows = []
+  for (let row = 0; row < table.cells.length; row += 1) {
+    rows.push(
+      Array.from({ length: table.cols }, (_, col) => markdownCell(table, row, col))
+    )
+  }
+  const header = rows[0]
+  const aligns = table.aligns?.[0] || []
+  const divider = Array.from({ length: table.cols }, (_, col) => {
+    const align = aligns[col]
+    if (align === 'left') return ':---'
+    if (align === 'right') return '---:'
+    return ':---:'
+  })
   const lines = [
-    `# ${doc?.title || '思维导图'}`,
-    '',
-    `> 由 AeroMindmap 导出 · ${new Date().toLocaleString('zh-CN')}`,
+    `| ${header.join(' | ')} |`,
+    `| ${divider.join(' | ')} |`,
+    ...rows.slice(1).map((row) => `| ${row.join(' | ')} |`),
     '',
   ]
-  const walk = (node, depth) => {
-    const indent = '  '.repeat(depth)
-    const content = richToMarkdown(node.rich, node.text)
-    const text = depth === 0 && !node.rich ? `**${content}**` : content
-    lines.push(`${indent}- ${text}`)
-    for (const child of node.children || []) walk(child, depth + 1)
+  return lines
+}
+
+/** 代码块内容里最长的连续反引号长度，用来决定围栏长度。 */
+function longestBacktickRun(lines) {
+  let longest = 0
+  for (const line of lines) {
+    for (const run of String(line).match(/`+/g) || []) {
+      longest = Math.max(longest, run.length)
+    }
   }
-  walk(doc.root, 0)
-  return `${lines.join('\n')}\n`
+  return longest
+}
+
+function isCodeParagraph(paragraph) {
+  return /^\s*<code>[\s\S]*<\/code>\s*$/i.test(paragraph?.html || '')
+}
+
+function paragraphContent(paragraph) {
+  const quote = /^▍\s*/.test(paragraph.text || '')
+  const content = markdownInline(paragraph.html, paragraph.text).replace(
+    /^(?:\*+▍\s*\*+|▍\s*)/,
+    ''
+  )
+  return { quote, content }
+}
+
+/**
+ * 与导入器保持可往返：标题导入的节点还原成 `#`，列表导入的节点（listKind）还原成
+ * `-` / `1.` 列表并按嵌套层级缩进；正文段落、表格、图片、行内格式输出对应语法；
+ * 代码块围栏按内容里最长的连续反引号自动加长，避免内容里的 ``` 提前结束围栏。
+ */
+export function buildMarkdown(doc = state.doc) {
+  const lines = []
+
+  const blank = () => {
+    if (lines.length && lines[lines.length - 1] !== '') lines.push('')
+  }
+
+  // 节点正文（首个段落是节点标题，已单独输出）。
+  const bodyLines = (node, indent) => {
+    const out = []
+    let code = []
+    const flushCode = () => {
+      if (!code.length) return
+      const fence = '`'.repeat(Math.max(3, longestBacktickRun(code) + 1))
+      if (out.length) out.push('')
+      out.push(`${indent}${fence}`)
+      for (const line of code) out.push(line ? `${indent}${line}` : '')
+      out.push(`${indent}${fence}`)
+      code = []
+    }
+    for (const paragraph of (node.paragraphs || []).slice(1)) {
+      if (isCodeParagraph(paragraph)) {
+        code.push(paragraph.text || '')
+        continue
+      }
+      flushCode()
+      const { quote, content } = paragraphContent(paragraph)
+      if (!content.trim()) continue
+      if (out.length) out.push('')
+      out.push(quote ? `${indent}> ${content}` : `${indent}${content}`)
+    }
+    flushCode()
+    if (node.image?.src) {
+      if (out.length) out.push('')
+      out.push(`${indent}![图片](${node.image.src})`)
+    }
+    if (node.table) {
+      if (out.length) out.push('')
+      out.push(...markdownTable(node.table).map((line) => `${indent}${line}`))
+    }
+    return out
+  }
+
+  const titleLine = (node, ordered) => {
+    const first = node.paragraphs?.[0]
+    let value = markdownInline(first?.html, first?.text ?? node.text ?? '')
+    // 有序列表项文本里带着导入时补的序号，导出改由列表标记重新编号。
+    if (ordered) value = value.replace(/^\d+[.)]\s*/, '')
+    return value.replace(/\s+$/, '')
+  }
+
+  const heading = (node, level) => {
+    blank()
+    lines.push(`${'#'.repeat(Math.min(6, Math.max(1, level)))} ${titleLine(node, false)}`.trimEnd())
+    const body = bodyLines(node, '')
+    if (body.length) {
+      blank()
+      lines.push(...body)
+    }
+    childrenOf(node, level, '')
+  }
+
+  const listItem = (node, level, indent, marker) => {
+    const bodyIndent = `${indent}${' '.repeat(marker.length + 1)}`
+    lines.push(`${indent}${marker} ${titleLine(node, node.listKind === 'ol')}`.trimEnd())
+    const body = bodyLines(node, bodyIndent)
+    if (body.length) {
+      lines.push('')
+      lines.push(...body)
+    }
+    // 子列表按标记宽度缩进，保证仍是该列表项的子列表。
+    childrenOf(node, level, bodyIndent)
+  }
+
+  const childrenOf = (parent, level, indent) => {
+    let ordered = 0
+    let inList = false
+    for (const child of parent.children || []) {
+      if (child.listKind !== 'ul' && child.listKind !== 'ol') {
+        ordered = 0
+        inList = false
+        heading(child, level + 1)
+        continue
+      }
+      if (!inList) blank()
+      inList = true
+      if (child.listKind === 'ol') {
+        ordered += 1
+        listItem(child, level, indent, `${ordered}.`)
+      } else {
+        ordered = 0
+        listItem(child, level, indent, '-')
+      }
+    }
+  }
+
+  const root = doc?.root
+  if (root) {
+    if (root.listKind === 'ul' || root.listKind === 'ol') {
+      // 纯列表导入的根没有标题层级，按顶层列表输出。
+      childrenOf({ children: [root] }, 0, '')
+    } else {
+      heading(root, 1)
+    }
+  }
+  return `${lines.join('\n').trimEnd()}\n`
 }
 
 export function buildTxt(doc = state.doc) {
@@ -125,6 +282,12 @@ function tableCellY(node, row) {
   let y = node.table.y
   for (let index = 0; index < row; index += 1) y += node.table.rowHeights[index]
   return y
+}
+
+function textDecoration(segment) {
+  return [segment.underline ? 'underline' : '', segment.strike ? 'line-through' : '']
+    .filter(Boolean)
+    .join(' ')
 }
 
 export function buildSvgMarkup(doc = state.doc) {
@@ -189,7 +352,7 @@ export function buildSvgMarkup(doc = state.doc) {
     const branchColor = node.color || theme.primary
     const rx = isRoot ? 16 : isBranch ? 13 : 11
     const fill = isRoot ? node.bg || theme.primary : isBranch ? node.bg || branchColor : node.bg || NODE_FILL
-    const stroke = isRoot ? theme.primary : isBranch ? node.bg || branchColor : branchColor || NODE_BORDER
+    const stroke = isRoot ? theme.primary : isBranch ? branchColor : branchColor || NODE_BORDER
     const strokeWidth = isRoot ? 2 : isBranch ? 1.5 : 1.3
     const baseColor = nodeTextColor(node, theme)
 
@@ -305,13 +468,16 @@ export function buildSvgMarkup(doc = state.doc) {
                   ? x + width - CELL_PAD_X - lineWidth
                   : x + width / 2 - lineWidth / 2
             const lineY =
-              y + height / 2 + (lineIndex - (lines.length - 1) / 2) * CELL_LINE_HEIGHT
+              y + (cell?.textOffsetY ?? height / 2 - (lines.length - 1) * CELL_LINE_HEIGHT / 2) +
+              lineIndex * CELL_LINE_HEIGHT
             const tspans = line.segments
               .map((segment) => {
                 const attrs = [
                   `font-weight="${segment.bold ? 700 : 500}"`,
                   segment.italic ? 'font-style="italic"' : '',
-                  segment.underline ? 'text-decoration="underline"' : '',
+                  segment.underline || segment.strike
+                    ? `text-decoration="${textDecoration(segment)}"`
+                    : '',
                   `fill="${escapeXml(segment.color || theme.text)}"`,
                 ]
                   .filter(Boolean)

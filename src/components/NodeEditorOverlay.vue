@@ -34,7 +34,22 @@ const NodeTableRow = TableRow.extend({
   },
 })
 
-const emit = defineEmits(['update', 'measure', 'commit', 'cancel', 'blur', 'history', 'style'])
+// 单元格垂直对齐也要能在编辑态里保留，否则进出一次编辑就被重置回居中。
+const NodeTableCell = TableCell.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      valign: {
+        default: null,
+        parseHTML: (element) => element.style.verticalAlign || null,
+        renderHTML: (attributes) =>
+          attributes.valign ? { style: `vertical-align:${attributes.valign}` } : {},
+      },
+    }
+  },
+})
+
+const emit = defineEmits(['update', 'measure', 'commit', 'cancel', 'blur', 'history', 'style', 'cell'])
 
 const root = ref(null)
 // 编辑器的挂载点：ProseMirror DOM 只在这里挂载一次，重渲染不搬动它，光标不会被重置。
@@ -43,7 +58,8 @@ let lastPayload = null
 let loading = false
 let composing = false
 let measureTimer = 0
-// 编辑浮层的缩放系数：表格列宽/行高、字号都以节点坐标系存储，读写时按视口缩放换算。
+// 编辑器长在节点卡片里，卡片层统一做缩放：
+// 内容本身按场景坐标排版，浏览器测得的屏幕尺寸需要除以缩放系数才能还原成场景坐标。
 let viewScale = 1
 // 装载时的节点级样式；用于判断行内格式是否需要回写节点基础样式。
 let baseStyle = {}
@@ -79,6 +95,10 @@ function escapeAttr(value) {
 
 function normalizeAlign(value) {
   return value === 'left' || value === 'right' ? value : 'center'
+}
+
+function normalizeVAlign(value) {
+  return value === 'top' || value === 'bottom' ? value : 'middle'
 }
 
 function applyBaseMarks(html, style = {}) {
@@ -168,6 +188,7 @@ function buildTableHtml(table, scale) {
     let cells = ''
     for (let c = 0; c < table.cols; c += 1) {
       const align = normalizeAlign(table.aligns?.[r]?.[c])
+      const valign = normalizeVAlign(table.valigns?.[r]?.[c])
       const rich = table.cellHtml?.[r]?.[c] || ''
       const text = String(table.cells?.[r]?.[c] ?? '')
       const lines = rich ? splitRichLines(rich) : text.split('\n')
@@ -175,7 +196,7 @@ function buildTableHtml(table, scale) {
       const paragraphs = source
         .map((line) => `<p style="text-align:${align}">${line || ''}</p>`)
         .join('')
-      cells += `<td colwidth="${Math.round((table.colWidths?.[c] || 84) * factor)}">${
+      cells += `<td colwidth="${Math.round((table.colWidths?.[c] || 84) * factor)}" style="vertical-align:${valign}">${
         paragraphs || '<p></p>'
       }</td>`
     }
@@ -264,33 +285,40 @@ function readTable(editor) {
   const cells = []
   const cellHtml = []
   const aligns = []
+  const valigns = []
   tableNode.forEach((row) => {
     const rowCells = []
     const rowHtml = []
     const rowAligns = []
+    const rowVAligns = []
     row.forEach((cell) => {
       const content = readCellContent(cell)
       const align = normalizeAlign(cell.firstChild?.attrs?.textAlign)
+      const valign = normalizeVAlign(cell.attrs?.valign)
       const repeat = Math.max(1, Number(cell.attrs?.colspan) || 1)
       for (let index = 0; index < repeat; index += 1) {
         rowCells.push(content.text)
         rowHtml.push(content.html)
         rowAligns.push(align)
+        rowVAligns.push(valign)
       }
     })
     while (rowCells.length < cols) {
       rowCells.push('')
       rowHtml.push('')
       rowAligns.push('center')
+      rowVAligns.push('middle')
     }
     cells.push(rowCells.slice(0, cols))
     cellHtml.push(rowHtml.slice(0, cols))
     aligns.push(rowAligns.slice(0, cols))
+    valigns.push(rowVAligns.slice(0, cols))
   })
   while (cells.length < rows) {
     cells.push(Array.from({ length: cols }, () => ''))
     cellHtml.push(Array.from({ length: cols }, () => ''))
     aligns.push(Array.from({ length: cols }, () => 'center'))
+    valigns.push(Array.from({ length: cols }, () => 'middle'))
   }
   const dom = editor.view.dom
   const colWidths = []
@@ -315,7 +343,7 @@ function readTable(editor) {
   for (let index = 0; index < rows; index += 1) {
     if (!rowHeights[index]) rowHeights[index] = 30
   }
-  return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns }
+  return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns, valigns }
 }
 
 function readPayload(editor) {
@@ -493,29 +521,97 @@ function applyTextMark(type) {
 }
 
 // 光标在表格内时显示的表格操作条。
+// 它 teleport 到不缩放的浮层里，坐标用屏幕像素测量表格矩形，
+// 所以缩放/平移时尺寸恒定、位置仍贴着表格，不会被卡片层压小或裁掉。
 const tableMenu = ref({ visible: false, left: 0, top: 0 })
+const tableBarRef = ref(null)
+const TABLE_BAR_GAP = 8
+const TABLE_BAR_MARGIN = 8
+let menuRaf = 0
+let lastEditorRect = null
+
+function hideTableMenu() {
+  if (tableMenu.value.visible) tableMenu.value = { ...tableMenu.value, visible: false }
+  lastEditorRect = null
+}
+
+/** 按表格的屏幕矩形定位操作条：左边界对齐表格，垂直贴在表格上边缘外侧。 */
+function measureTableMenu() {
+  const editor = instance.value
+  const table = editor && !loading && editor.isActive('table')
+    ? editor.view.dom.querySelector('table')
+    : null
+  if (!table) {
+    hideTableMenu()
+    return
+  }
+  const rect = table.getBoundingClientRect()
+  if (!rect.width) {
+    hideTableMenu()
+    return
+  }
+  const bar = tableBarRef.value
+  const barW = bar?.offsetWidth || 250
+  const barH = bar?.offsetHeight || 30
+  const viewportW = window.innerWidth
+  const viewportH = window.innerHeight
+  const maxLeft = Math.max(TABLE_BAR_MARGIN, viewportW - barW - TABLE_BAR_MARGIN)
+  // 水平：默认与表格左边界对齐；右侧放不下时改为以表格为中心（允许溢出卡片，但不压缩按钮）。
+  let left = rect.left
+  if (left + barW > viewportW - TABLE_BAR_MARGIN) {
+    left = rect.left + rect.width / 2 - barW / 2
+  }
+  left = Math.min(Math.max(TABLE_BAR_MARGIN, left), maxLeft)
+  // 垂直：贴在表格上边缘之外；上方确实没有空间时才落到表格下方，避免压住首行。
+  let top = rect.top - barH - TABLE_BAR_GAP
+  if (top < TABLE_BAR_MARGIN) {
+    const below = rect.bottom + TABLE_BAR_GAP
+    top =
+      below + barH <= viewportH - TABLE_BAR_MARGIN
+        ? below
+        : Math.max(TABLE_BAR_MARGIN, Math.min(top, viewportH - barH - TABLE_BAR_MARGIN))
+  }
+  const next = { visible: true, left: Math.round(left), top: Math.round(top) }
+  const current = tableMenu.value
+  if (
+    !current.visible ||
+    Math.abs(current.left - next.left) > 0.5 ||
+    Math.abs(current.top - next.top) > 0.5
+  ) {
+    tableMenu.value = next
+  }
+}
+
+// 编辑中允许平移/缩放，操作条在浮层里不会跟着 transform 走，用 rAF 跟随表格矩形。
+function followTableMenu() {
+  menuRaf = 0
+  if (!tableMenu.value.visible) return
+  const rootRect = root.value?.getBoundingClientRect()
+  const moved =
+    !rootRect ||
+    !lastEditorRect ||
+    Math.abs(rootRect.left - lastEditorRect.left) > 0.5 ||
+    Math.abs(rootRect.top - lastEditorRect.top) > 0.5 ||
+    Math.abs(rootRect.width - lastEditorRect.width) > 0.5
+  if (moved && rootRect) {
+    lastEditorRect = { left: rootRect.left, top: rootRect.top, width: rootRect.width }
+    measureTableMenu()
+  }
+  if (tableMenu.value.visible) menuRaf = requestAnimationFrame(followTableMenu)
+}
 
 function updateTableMenu() {
-  const editor = instance.value
-  const rootEl = root.value
-  if (!editor || !rootEl || loading) {
-    if (tableMenu.value.visible) tableMenu.value = { ...tableMenu.value, visible: false }
-    return
-  }
-  const table = editor.isActive('table') ? editor.view.dom.querySelector('table') : null
-  if (!table) {
-    if (tableMenu.value.visible) tableMenu.value = { ...tableMenu.value, visible: false }
-    return
-  }
-  const tableRect = table.getBoundingClientRect()
-  const rootRect = rootEl.getBoundingClientRect()
-  const width = 250
-  const left = Math.max(
-    0,
-    Math.min(rootRect.width - width, tableRect.left - rootRect.left)
-  )
-  const top = Math.max(0, tableRect.top - rootRect.top - 32)
-  tableMenu.value = { visible: true, left, top }
+  measureTableMenu()
+  if (!tableMenu.value.visible) return
+  // 首帧还没有 bar 的实测宽高，渲染出来后再校正一次位置。
+  nextTick(measureTableMenu)
+  if (!menuRaf) menuRaf = requestAnimationFrame(followTableMenu)
+}
+
+function stopTableMenuFollow() {
+  if (menuRaf) cancelAnimationFrame(menuRaf)
+  menuRaf = 0
+  lastEditorRect = null
 }
 
 function runTableCommand(command) {
@@ -526,10 +622,46 @@ function runTableCommand(command) {
   editor.chain().focus()[command]().run()
   flushPayload()
   nextTick(() => {
-    updateTableMenu()
     updateRowHandles()
     updateColHandles()
+    updateTableMenu()
   })
+}
+
+/**
+ * 光标所在单元格（行/列）。工具面板的「第 X 行 · 第 Y 列」与对齐高亮读 tableFocus，
+ * 光标一动就抛出去，面板打开时显示的是光标真正停留的那一格。
+ */
+let lastCellKey = ''
+
+function caretCell(editor) {
+  const { $from } = editor.state.selection
+  let cellDepth = -1
+  for (let depth = $from.depth; depth > 0; depth -= 1) {
+    const name = $from.node(depth).type.name
+    if (name === 'tableCell' || name === 'tableHeader') {
+      cellDepth = depth
+      break
+    }
+  }
+  if (cellDepth < 2) return null
+  const tableDepth = cellDepth - 2
+  const rowDepth = cellDepth - 1
+  const row = $from.index(tableDepth)
+  const cellIndex = $from.index(rowDepth)
+  let col = 0
+  $from.node(rowDepth).forEach((cell, offset, index) => {
+    if (index < cellIndex) col += Number(cell.attrs?.colspan) || 1
+  })
+  return { row, col }
+}
+
+function syncCaretCell(editor) {
+  const next = editor ? caretCell(editor) : null
+  const key = next ? `${next.row}:${next.col}` : ''
+  if (key === lastCellKey) return
+  lastCellKey = key
+  emit('cell', next)
 }
 
 function measureNow(user) {
@@ -577,13 +709,14 @@ function updateRowHandles() {
     return
   }
   const rootRect = rootEl.getBoundingClientRect()
+  const scale = viewScale || 1
   rowHandles.value = rows.map((row, index) => {
     const rect = row.getBoundingClientRect()
     return {
       index,
-      left: Math.round(rect.left - rootRect.left),
-      top: Math.round(rect.bottom - rootRect.top) - 4,
-      width: Math.round(rect.width),
+      left: Math.round((rect.left - rootRect.left) / scale),
+      top: Math.round((rect.bottom - rootRect.top) / scale) - 4,
+      width: Math.round(rect.width / scale),
     }
   })
 }
@@ -596,9 +729,12 @@ function currentRowHeights() {
       heights[index] = override
       return
     }
+    // 样式上的行高已经是场景坐标；只有实测尺寸需要除以缩放系数。
     const explicit = Number.parseFloat(row.style.height)
-    const value = Number.isFinite(explicit) ? explicit : row.getBoundingClientRect().height
-    heights[index] = Math.round(value / (viewScale || 1)) || 30
+    const value = Number.isFinite(explicit)
+      ? explicit
+      : row.getBoundingClientRect().height / (viewScale || 1)
+    heights[index] = Math.round(value) || 30
   })
   return heights
 }
@@ -623,7 +759,7 @@ function onRowResizeMove(event) {
   const scale = viewScale || 1
   const delta = (event.clientY - drag.startY) / scale
   const next = clampNumber(Math.round((drag.heights[drag.index] || 30) + delta), 24, 160)
-  row.style.height = `${Math.round(next * scale)}px`
+  row.style.height = `${next}px`
   rowHeightOverrides.set(drag.index, next)
   updateRowHandles()
   // 拖动中节流写回节点数据：卡片随行高一起变化，但整段拖拽只产生一条全局记录。
@@ -667,11 +803,12 @@ function currentColWidths() {
   const cells = tableFirstRowCells()
   if (cols.length) {
     return cols.map((col, index) => {
+      // colgroup 上写的是场景坐标，实测尺寸才需要按缩放换算。
       const explicit = Number.parseFloat(col.style.width)
+      if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit) || 36
       const measured = col.getBoundingClientRect?.().width || 0
       const fallback = cells[index]?.getBoundingClientRect().width || 0
-      const width = Number.isFinite(explicit) && explicit > 0 ? explicit : measured || fallback
-      return Math.round(width / scale) || 36
+      return Math.round((measured || fallback) / scale) || 36
     })
   }
   return cells.map((cell) => Math.round(cell.getBoundingClientRect().width / scale) || 36)
@@ -681,15 +818,14 @@ function currentColWidths() {
 function applyColWidths(widths) {
   const table = tableElement()
   if (!table) return
-  const scale = viewScale || 1
   const cols = [...table.querySelectorAll('colgroup > col')]
   if (!cols.length) return
   let total = 0
   widths.forEach((width, index) => {
     total += width
-    if (cols[index]) cols[index].style.width = `${Math.round(width * scale)}px`
+    if (cols[index]) cols[index].style.width = `${Math.round(width)}px`
   })
-  table.style.width = `${Math.round(total * scale)}px`
+  table.style.width = `${Math.round(total)}px`
 }
 
 function updateColHandles() {
@@ -701,6 +837,7 @@ function updateColHandles() {
   }
   const rootRect = rootEl.getBoundingClientRect()
   const tableRect = table.getBoundingClientRect()
+  const scale = viewScale || 1
   const cells = tableFirstRowCells()
   if (!tableRect.width || !cells.length) {
     if (colHandles.value.length) colHandles.value = []
@@ -713,9 +850,9 @@ function updateColHandles() {
     if (index >= cells.length - 1) return
     handles.push({
       index,
-      left: Math.round(tableRect.left - rootRect.left + acc) - 4,
-      top: Math.round(tableRect.top - rootRect.top),
-      height: Math.round(tableRect.height),
+      left: Math.round((tableRect.left - rootRect.left + acc) / scale) - 4,
+      top: Math.round((tableRect.top - rootRect.top) / scale),
+      height: Math.round(tableRect.height / scale),
     })
   })
   colHandles.value = handles
@@ -787,8 +924,7 @@ function applyColumnWidthsToDoc(widths) {
     }
   })
   if (!tableNode) return
-  // 文档里的 colwidth 存的是按当前缩放换算后的像素值（与 buildTableHtml 一致）。
-  const scale = viewScale || 1
+  // 节点内的列宽统一按场景坐标存储，与布局/导出保持同一套数值。
   const tr = state.tr
   let rowPos = tablePos + 1
   tableNode.forEach((row) => {
@@ -798,7 +934,7 @@ function applyColumnWidthsToDoc(widths) {
       const span = Math.max(1, Number(cell.attrs?.colspan) || 1)
       const colwidth = []
       for (let index = 0; index < span; index += 1) {
-        colwidth.push(Math.round((widths[col + index] || 36) * scale))
+        colwidth.push(Math.round(widths[col + index] || 36))
       }
       tr.setNodeMarkup(cellPos, undefined, { ...cell.attrs, colwidth })
       cellPos += cell.nodeSize
@@ -890,6 +1026,57 @@ function setFormat(type, value) {
   flushPayload()
 }
 
+/** 垂直对齐：只改光标所在单元格的属性，选区不动。 */
+function setCellVAlign(value) {
+  const editor = instance.value
+  if (!editor || !caretCell(editor)) return
+  editor.chain().focus().updateAttributes('tableCell', { valign: value }).run()
+  flushPayload()
+}
+
+/** 把光标放回原来那一格：重建表格后位置全变，按行列序号重新定位。 */
+function restoreCaretCell(editor, cell, table) {
+  if (!cell || !table) return
+  const positions = []
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name === 'tableCell' || node.type.name === 'tableHeader') positions.push(pos)
+  })
+  if (!positions.length) return
+  const cols = Math.max(1, Number(table.cols) || 1)
+  const index = Math.max(0, Math.min(positions.length - 1, cell.row * cols + cell.col))
+  editor.commands.setTextSelection(positions[index] + 1)
+}
+
+/**
+ * 工具面板改了行高/列宽/行列数后，把节点上的表格数据推回编辑器，
+ * 否则编辑器手里的还是旧表格，下一次输入就会把它写回节点、覆盖面板改动。
+ */
+function refreshTable(table) {
+  const editor = instance.value
+  if (!editor) return
+  const caret = caretCell(editor)
+  let pos = null
+  let size = 0
+  editor.state.doc.forEach((node, offset) => {
+    if (pos !== null || node.type.name !== 'table') return
+    pos = offset
+    size = node.nodeSize
+  })
+  const html = buildTableHtml(table, 1)
+  if (pos === null && !html) return
+  loading = true
+  if (pos === null) {
+    editor.commands.insertContentAt(editor.state.doc.content.size, html)
+  } else if (!html) {
+    editor.commands.deleteRange({ from: pos, to: pos + size })
+  } else {
+    editor.commands.insertContentAt({ from: pos, to: pos + size }, html)
+  }
+  loading = false
+  restoreCaretCell(editor, caret, table)
+  flushPayload()
+}
+
 function insertLineBreak() {
   const editor = instance.value
   if (!editor) return
@@ -924,7 +1111,7 @@ const instance = useEditor({
     Table.configure({ resizable: true, cellMinWidth: 36, lastColumnResizable: true }),
     NodeTableRow,
     TableHeader,
-    TableCell,
+    NodeTableCell,
   ],
   editorProps: {
     attributes: { class: 'node-editor-prosemirror', spellcheck: 'false' },
@@ -996,11 +1183,13 @@ const instance = useEditor({
     }
     updateFormatState()
     updateTableMenu()
+    syncCaretCell(editor)
   },
   onTransaction({ editor }) {
     payloadSource = editor
     updateFormatState()
     updateTableMenu()
+    syncCaretCell(editor)
     // 表格列宽拖拽等事务不一定触发 onUpdate；节流同步一次，让分界线移动即时反映到画布节点。
     if (!loading && !composing && editor.isActive('table')) scheduleTableFlush()
   },
@@ -1039,10 +1228,11 @@ function load(options = {}) {
   rowHeightOverrides.clear()
   rowDrag = null
   rowHandles.value = []
+  lastCellKey = ''
   clearHistory(editor)
   // Tiptap 默认按 HTML 规则折叠空白，会把行首/行尾/连续空格吃掉；加载内容时必须完整保留。
   editor.commands.setContent(
-    buildContent(paragraphs, highlightRanges, nodeStyle, table, viewScale),
+    buildContent(paragraphs, highlightRanges, nodeStyle, table, 1),
     false,
     { preserveWhitespace: 'full' }
   )
@@ -1054,9 +1244,10 @@ function load(options = {}) {
     loading = false
     editor.commands.focus(focusAtStart ? 'start' : 'end')
     measureNow(false)
-    updateTableMenu()
     updateRowHandles()
     updateColHandles()
+    updateTableMenu()
+    syncCaretCell(editor)
   })
 }
 
@@ -1072,7 +1263,9 @@ function unload() {
   clearTimeout(colDragFlushTimer)
   colDragFlushTimer = 0
   colHandles.value = []
-  tableMenu.value = { ...tableMenu.value, visible: false }
+  hideTableMenu()
+  stopTableMenuFollow()
+  lastCellKey = ''
   editorState.active = false
   instance.value?.commands.blur()
 }
@@ -1128,6 +1321,7 @@ onMounted(() => {
   editorActions.undo = undo
   editorActions.redo = redo
   editorActions.focus = focus
+  editorActions.setCellVAlign = setCellVAlign
   mountEditor()
   nextTick(mountEditor)
 })
@@ -1136,6 +1330,7 @@ onBeforeUnmount(() => {
   clearTimeout(measureTimer)
   clearTimeout(rowDragFlushTimer)
   clearTimeout(colDragFlushTimer)
+  stopTableMenuFollow()
   window.removeEventListener('pointermove', onRowResizeMove)
   window.removeEventListener('pointerup', onRowResizeEnd)
   window.removeEventListener('pointercancel', onRowResizeEnd)
@@ -1145,7 +1340,12 @@ onBeforeUnmount(() => {
   resetEditorState()
 })
 
-defineExpose({ load, unload, focus, measure: () => measureNow(true), setFormat, getPayload, isEmpty, undo, redo })
+// 视图缩放变化时更新换算系数（卡片层 transform 变了，屏幕尺寸与场景尺寸的比例也跟着变）。
+function setScale(value) {
+  viewScale = Number(value) || 1
+}
+
+defineExpose({ load, unload, focus, setScale, measure: () => measureNow(true), setFormat, getPayload, isEmpty, undo, redo, refreshTable })
 
 defineOptions({ name: 'NodeEditorOverlay' })
 </script>
@@ -1172,21 +1372,28 @@ defineOptions({ name: 'NodeEditorOverlay' })
       :aria-label="t('调整列宽')"
       @pointerdown.prevent.stop="startColResize($event, handle.index)"
     ></div>
-    <div
-      v-if="tableMenu.visible"
-      class="node-table-tools"
-      :style="{ left: `${tableMenu.left}px`, top: `${tableMenu.top}px` }"
-      role="toolbar"
-      :aria-label="t('表格操作')"
-      @pointerdown.prevent.stop
-    >
-      <button type="button" :title="t('上方插入行')" :aria-label="t('上方插入行')" @click="runTableCommand('addRowBefore')">行↑</button>
-      <button type="button" :title="t('下方插入行')" :aria-label="t('下方插入行')" @click="runTableCommand('addRowAfter')">行↓</button>
-      <button type="button" :title="t('左侧插入列')" :aria-label="t('左侧插入列')" @click="runTableCommand('addColumnBefore')">列←</button>
-      <button type="button" :title="t('右侧插入列')" :aria-label="t('右侧插入列')" @click="runTableCommand('addColumnAfter')">列→</button>
-      <button type="button" :title="t('删除行')" :aria-label="t('删除行')" @click="runTableCommand('deleteRow')">删行</button>
-      <button type="button" :title="t('删除列')" :aria-label="t('删除列')" @click="runTableCommand('deleteColumn')">删列</button>
-      <button type="button" class="danger" :title="t('删除表格')" :aria-label="t('删除表格')" @click="runTableCommand('deleteTable')">删表</button>
-    </div>
+    <!--
+      表格操作条：脱离随缩放的卡片层，用屏幕坐标定位（position: fixed），
+      任何倍率下尺寸与字号恒定，水平对齐表格左边界、垂直贴在表格上边缘外侧。
+    -->
+    <Teleport to=".app">
+      <div
+        v-if="tableMenu.visible"
+        ref="tableBarRef"
+        class="node-table-tools"
+        :style="{ left: `${tableMenu.left}px`, top: `${tableMenu.top}px` }"
+        role="toolbar"
+        :aria-label="t('表格操作')"
+        @pointerdown.prevent.stop
+      >
+        <button type="button" :title="t('上方插入行')" :aria-label="t('上方插入行')" @click="runTableCommand('addRowBefore')">行↑</button>
+        <button type="button" :title="t('下方插入行')" :aria-label="t('下方插入行')" @click="runTableCommand('addRowAfter')">行↓</button>
+        <button type="button" :title="t('左侧插入列')" :aria-label="t('左侧插入列')" @click="runTableCommand('addColumnBefore')">列←</button>
+        <button type="button" :title="t('右侧插入列')" :aria-label="t('右侧插入列')" @click="runTableCommand('addColumnAfter')">列→</button>
+        <button type="button" :title="t('删除行')" :aria-label="t('删除行')" @click="runTableCommand('deleteRow')">删行</button>
+        <button type="button" :title="t('删除列')" :aria-label="t('删除列')" @click="runTableCommand('deleteColumn')">删列</button>
+        <button type="button" class="danger" :title="t('删除表格')" :aria-label="t('删除表格')" @click="runTableCommand('deleteTable')">删表</button>
+      </div>
+    </Teleport>
   </div>
 </template>

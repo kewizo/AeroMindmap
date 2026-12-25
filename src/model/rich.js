@@ -1,5 +1,21 @@
-const ALLOWED_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'SPAN', 'BR', 'DIV', 'P'])
+const ALLOWED_TAGS = new Set([
+  'B',
+  'STRONG',
+  'I',
+  'EM',
+  'U',
+  'S',
+  'DEL',
+  'STRIKE',
+  'CODE',
+  'A',
+  'SPAN',
+  'BR',
+  'DIV',
+  'P',
+])
 const COLOR_PATTERN = /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{3,20})$/i
+const SAFE_HREF = /^(https?:|mailto:|tel:|#)/i
 const MEDIA_ATTR = 'data-inline-media'
 
 function escapeText(value) {
@@ -83,7 +99,13 @@ export function sanitizeRich(html) {
       const style = cleanStyle(node.getAttribute('style'))
       return style ? `<span style="${escapeAttr(style)}">${inner}</span>` : inner
     }
-    const name = tag === 'STRONG' ? 'b' : tag === 'EM' ? 'i' : tag.toLowerCase()
+    if (tag === 'A') {
+      const href = String(node.getAttribute('href') || '').trim()
+      // 只保留安全协议，避免导入时带入 javascript: 之类的链接。
+      return SAFE_HREF.test(href) ? `<a href="${escapeAttr(href)}">${inner}</a>` : inner
+    }
+    const name =
+      tag === 'STRONG' ? 'b' : tag === 'EM' ? 'i' : tag === 'DEL' || tag === 'STRIKE' ? 's' : tag.toLowerCase()
     return `<${name}>${inner}</${name}>`
   }
 
@@ -194,7 +216,7 @@ export function splitRichLines(html) {
 }
 
 export function htmlHasFormatting(html) {
-  return /<(b|strong|i|em|u|span|br|div|p)\b/i.test(String(html || ''))
+  return /<(b|strong|i|em|u|s|del|strike|code|a|span|br|div|p)\b/i.test(String(html || ''))
 }
 
 /**
@@ -205,7 +227,20 @@ export function parseRich(html) {
   if (!root) {
     const plain = String(html ?? '').replace(/<[^>]*>/g, '')
     return plain
-      ? [{ text: plain, bold: false, italic: false, underline: false, color: '', fontSize: '', highlight: false }]
+      ? [
+          {
+            text: plain,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            code: false,
+            href: '',
+            color: '',
+            fontSize: '',
+            highlight: false,
+          },
+        ]
       : []
   }
 
@@ -218,6 +253,9 @@ export function parseRich(html) {
       last.bold === style.bold &&
       last.italic === style.italic &&
       last.underline === style.underline &&
+      !!last.strike === !!style.strike &&
+      !!last.code === !!style.code &&
+      (last.href || '') === (style.href || '') &&
       last.color === style.color &&
       last.fontSize === style.fontSize &&
       last.highlight === style.highlight
@@ -249,7 +287,12 @@ export function parseRich(html) {
     if (tag === 'B' || tag === 'STRONG') next = { ...style, bold: true }
     else if (tag === 'I' || tag === 'EM') next = { ...style, italic: true }
     else if (tag === 'U') next = { ...style, underline: true }
-    else if (tag === 'MARK') next = { ...style, highlight: true }
+    else if (tag === 'S' || tag === 'DEL' || tag === 'STRIKE') next = { ...style, strike: true }
+    else if (tag === 'CODE') next = { ...style, code: true }
+    else if (tag === 'A') {
+      const href = String(node.getAttribute('href') || '').trim()
+      next = { ...style, href, underline: true }
+    } else if (tag === 'MARK') next = { ...style, highlight: true }
     else if (tag === 'SPAN') {
       const raw = (node.getAttribute('style') || '').toLowerCase()
       const computed = node.style
@@ -270,6 +313,9 @@ export function parseRich(html) {
       bold: false,
       italic: false,
       underline: false,
+      strike: false,
+      code: false,
+      href: '',
       color: '',
       fontSize: '',
       highlight: false,
@@ -287,8 +333,11 @@ export function richToMarkdown(html, fallbackText = '') {
   return runs
     .map((run) => {
       let text = run.text
+      if (run.code) text = `\`${text}\``
       if (run.bold) text = `**${text}**`
       if (run.italic) text = `*${text}*`
+      if (run.strike) text = `~~${text}~~`
+      if (run.href) text = `[${text}](${run.href})`
       return text
     })
     .join('')

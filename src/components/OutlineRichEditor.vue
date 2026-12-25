@@ -88,6 +88,12 @@ function cellAlignOf(table, row, col) {
   return value === 'left' || value === 'right' ? value : 'center'
 }
 
+// 大纲表格同样要消费 valigns：单元格的 vertical-align 由它决定，与导图/导出一致。
+function cellVAlignOf(table, row, col) {
+  const value = table?.valigns?.[row]?.[col]
+  return value === 'top' || value === 'bottom' ? value : 'middle'
+}
+
 function currentModel() {
   return findNode(props.node.id)?.node || props.node
 }
@@ -133,7 +139,7 @@ function inlineTableHtml(node, avail) {
             .map((line) => `<div>${line || '<br>'}</div>`)
             .join('')
         : escapeHtml(text)
-      cells += `<td data-inline-cell="1" data-node-id="${escapeHtml(node.id)}" data-row="${r}" data-col="${c}" style="width:${widths[c]}px;height:${heights[r]}px;font-size:${fontSize}px;text-align:${cellAlignOf(table, r, c)}">${content}</td>`
+      cells += `<td data-inline-cell="1" data-node-id="${escapeHtml(node.id)}" data-row="${r}" data-col="${c}" style="width:${widths[c]}px;height:${heights[r]}px;font-size:${fontSize}px;text-align:${cellAlignOf(table, r, c)};vertical-align:${cellVAlignOf(table, r, c)}">${content}</td>`
     }
     rows += `<tr>${cells}</tr>`
   }
@@ -922,6 +928,28 @@ watch(alignSignature, () => {
   if (composing) return
   applyLineAlignDom()
 })
+
+// 垂直对齐只改 valigns，不动 text/rich：同样直接改 DOM 上单元格的 vertical-align，
+// 免得整块表格重建把光标和单元格编辑框踢掉。
+function applyCellVAlignDom() {
+  const el = editorRef.value
+  const model = currentModel()
+  if (!el || !model?.table) return
+  el.querySelectorAll('[data-inline-cell]').forEach((td) => {
+    const row = Number(td.dataset.row)
+    const col = Number(td.dataset.col)
+    if (!Number.isFinite(row) || !Number.isFinite(col)) return
+    td.style.verticalAlign = cellVAlignOf(model.table, row, col)
+  })
+}
+
+watch(
+  () => JSON.stringify(props.node.table?.valigns || null),
+  () => {
+    if (composing) return
+    applyCellVAlignDom()
+  }
+)
 
 watch(structureKey, () => {
   if (dragging) return

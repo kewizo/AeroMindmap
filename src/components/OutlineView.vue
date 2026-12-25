@@ -1,7 +1,10 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import FormatBar from './FormatBar.vue'
+import LinkToolBlock from './LinkToolBlock.vue'
+import NodeAdjustSheet from './NodeAdjustSheet.vue'
 import OutlineRichEditor from './OutlineRichEditor.vue'
+import OutlineTableSheet from './OutlineTableSheet.vue'
 import { t } from '../i18n'
 import { readVisibleBottom } from '../utils/viewport'
 import {
@@ -17,7 +20,9 @@ import {
   setNodeAlignAll,
   setNodeImage,
   setNodeLineAlign,
+  setNodeLink,
   setTableCellAlign,
+  setTableCellVAlign,
   state,
   toggleCollapse,
   redo,
@@ -131,6 +136,8 @@ const selectedNode = computed(() => {
     })(),
     textColor: style.color || '',
     bg: style.bg || '',
+    // 节点文字的垂直对齐：上/中/下，与导图共用节点样式。
+    vAlign: style.vAlign === 'top' || style.vAlign === 'bottom' ? style.vAlign : 'middle',
   }
 })
 
@@ -364,6 +371,18 @@ function activeCellAlign() {
   return value === 'left' || value === 'right' ? value : 'center'
 }
 
+function activeCellVAlign() {
+  if (cellSelection.id !== state.selectedId || cellSelection.row < 0) return ''
+  const table = findNode(cellSelection.id)?.node?.table
+  const value = table?.valigns?.[cellSelection.row]?.[cellSelection.col]
+  return value === 'top' || value === 'bottom' ? value : 'middle'
+}
+
+// 垂直对齐只对单元格有意义：光标不在当前节点的表格单元格内时整组隐藏。
+const inTableCell = computed(
+  () => cellSelection.id === state.selectedId && cellSelection.row >= 0 && cellSelection.col >= 0
+)
+
 function raiseRow(row) {
   if (!row) return
   select(row.node.id)
@@ -434,29 +453,89 @@ function confirmTablePick() {
 
 const mediaMenuOpen = ref(false)
 const mediaMenuPos = ref({ left: 0, top: 0 })
+// 九宫格按钮的菜单：根层（插入 / 表格工具 / 图片工具）与插入次级菜单两层。
+const menuView = ref('root')
+const linkDialogOpen = ref(false)
+const linkDraft = ref('')
+// 表格工具用大纲专用精简版（只有表格区块），图片工具仍用导图那份。
+const adjustOpen = ref(false)
+const imageToolsOpen = ref(false)
+const linkToolOpen = ref(false)
+
+const selectedTable = computed(() => selectedRow.value?.node?.table || null)
+const selectedImage = computed(() => selectedRow.value?.node?.image || null)
+const selectedLink = computed(() => selectedRow.value?.node?.link || '')
 
 function openMediaMenu(event) {
   if (!selectedRow.value) return
   const rect = event?.currentTarget?.getBoundingClientRect()
   if (rect) {
     mediaMenuPos.value = {
-      left: Math.max(8, Math.min(rect.left, window.innerWidth - 152)),
-      top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 108)),
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 156)),
+      top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 160)),
     }
   }
+  menuView.value = 'root'
   mediaMenuOpen.value = true
+}
+
+function closeMediaMenu() {
+  mediaMenuOpen.value = false
+  menuView.value = 'root'
+}
+
+function openInsertView() {
+  menuView.value = 'insert'
 }
 
 function chooseImage() {
   const row = selectedRow.value
-  mediaMenuOpen.value = false
+  closeMediaMenu()
   if (row) pickImage(row)
 }
 
 function chooseTable() {
   const row = selectedRow.value
-  mediaMenuOpen.value = false
+  closeMediaMenu()
   if (row) openTablePicker(row)
+}
+
+/** 链接与导图一致：写入节点 link，画布与大纲都按同一字段渲染徽标。 */
+function chooseLink() {
+  const row = selectedRow.value
+  closeMediaMenu()
+  if (!row) return
+  select(row.node.id)
+  linkDraft.value = row.node.link || ''
+  linkDialogOpen.value = true
+}
+
+function applyLink() {
+  setNodeLink(state.selectedId, linkDraft.value.trim())
+  linkDialogOpen.value = false
+}
+
+function removeLink() {
+  setNodeLink(state.selectedId, '')
+  linkDialogOpen.value = false
+}
+
+function openTableTools() {
+  if (!selectedTable.value) return
+  closeMediaMenu()
+  adjustOpen.value = true
+}
+
+function openImageTools() {
+  if (!selectedImage.value) return
+  closeMediaMenu()
+  imageToolsOpen.value = true
+}
+
+function openLinkTools() {
+  if (!selectedLink.value) return
+  closeMediaMenu()
+  linkToolOpen.value = true
 }
 
 // 当前聚焦的大纲编辑器光标所在行；未聚焦时返回 null，回退为节点整体对齐。
@@ -491,7 +570,14 @@ function applyFormat({ type, value }) {
     }
   }
   if (type === 'size') updateNodeStyle({ fontSize: value })
-  else if (type === 'align') {
+  else if (type === 'valign') {
+    // 表格里作用于当前单元格，普通节点作用于节点文字（与导图共用节点样式）。
+    if (cellSelection.id === state.selectedId && cellSelection.row >= 0 && cellSelection.col >= 0) {
+      setTableCellVAlign(cellSelection.row, cellSelection.col, value, cellSelection.id)
+    } else {
+      updateNodeStyle({ vAlign: value })
+    }
+  } else if (type === 'align') {
     if (cellSelection.id === state.selectedId && cellSelection.row >= 0 && cellSelection.col >= 0) {
       setTableCellAlign(cellSelection.row, cellSelection.col, value, cellSelection.id)
     } else {
@@ -559,6 +645,8 @@ function linkStyle(row) {
       class="outline-format"
       :node="selectedNode"
       :align="activeCellAlign() || caretFormat?.align || selectedNode.align"
+      :valign="activeCellVAlign() || selectedNode.vAlign"
+      :in-table-cell="inTableCell"
       :format="caretFormat"
       hide-bg
       @apply="applyFormat"
@@ -616,8 +704,10 @@ function linkStyle(row) {
         </button>
         <button
           class="fmt-btn"
-          :title="t('插入图片或表格')"
-          :aria-label="t('插入图片或表格')"
+          :title="t('插入与工具')"
+          :aria-label="t('插入与工具')"
+          :aria-haspopup="'menu'"
+          :aria-expanded="mediaMenuOpen ? 'true' : 'false'"
           :disabled="!selectedRow"
           @mousedown.prevent
           @click="openMediaMenu"
@@ -688,28 +778,148 @@ function linkStyle(row) {
     <input ref="fileInput" type="file" accept="image/*" hidden @change="onImageChange" />
 
     <Teleport to=".app">
-      <div v-if="mediaMenuOpen" class="outline-media-layer" @click.self="mediaMenuOpen = false">
+      <div v-if="mediaMenuOpen" class="outline-media-layer" @click.self="closeMediaMenu">
         <div
           class="outline-media-menu"
           role="menu"
           :style="{ left: `${mediaMenuPos.left}px`, top: `${mediaMenuPos.top}px` }"
         >
-          <button class="more-action" role="menuitem" @click="chooseImage">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="3" width="18" height="18" rx="3" />
-              <circle cx="8.5" cy="8.5" r="1.6" />
-              <path d="M21 15.5l-4.5-4.5L7 20" />
-            </svg>
-            <span>{{ t('插入图片') }}</span>
-          </button>
-          <button class="more-action" role="menuitem" @click="chooseTable">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
-              <path d="M3.5 9.5h17M3.5 14.5h17M9 4.5v15M15 4.5v15" />
-            </svg>
-            <span>{{ t('插入表格') }}</span>
-          </button>
+          <template v-if="menuView === 'root'">
+            <button class="more-action" role="menuitem" @click="openInsertView">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>{{ t('插入') }}</span>
+              <svg class="menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 5l7 7-7 7" />
+              </svg>
+            </button>
+            <!-- 只有当前节点带表格 / 图片时才出现对应工具入口 -->
+            <button
+              v-if="selectedTable"
+              class="more-action"
+              role="menuitem"
+              @click="openTableTools"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+                <path d="M3.5 9.5h17M3.5 14.5h17M9 4.5v15M15 4.5v15" />
+              </svg>
+              <span>{{ t('表格工具') }}</span>
+            </button>
+            <button
+              v-if="selectedImage"
+              class="more-action"
+              role="menuitem"
+              @click="openImageTools"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.6" />
+                <path d="M21 15.5l-4.5-4.5L7 20" />
+              </svg>
+              <span>{{ t('图片工具') }}</span>
+            </button>
+            <button
+              v-if="selectedLink"
+              class="more-action"
+              role="menuitem"
+              @click="openLinkTools"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 13a4.5 4.5 0 0 0 6.4 0l2.6-2.6a4.5 4.5 0 0 0-6.4-6.4L11.4 5.2" />
+                <path d="M14 11a4.5 4.5 0 0 0-6.4 0L5 13.6a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2" />
+              </svg>
+              <span>{{ t('链接工具') }}</span>
+            </button>
+          </template>
+          <template v-else>
+            <button class="more-action" role="menuitem" @click="menuView = 'root'">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M15 5l-7 7 7 7" />
+              </svg>
+              <span>{{ t('返回') }}</span>
+            </button>
+            <button class="more-action" role="menuitem" @click="chooseTable">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+                <path d="M3.5 9.5h17M3.5 14.5h17M9 4.5v15M15 4.5v15" />
+              </svg>
+              <span>{{ t('插入表格') }}</span>
+            </button>
+            <button class="more-action" role="menuitem" @click="chooseImage">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.6" />
+                <path d="M21 15.5l-4.5-4.5L7 20" />
+              </svg>
+              <span>{{ t('插入图片') }}</span>
+            </button>
+            <button class="more-action" role="menuitem" @click="chooseLink">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 13a4.5 4.5 0 0 0 6.4 0l2.6-2.6a4.5 4.5 0 0 0-6.4-6.4L11.4 5.2" />
+                <path d="M14 11a4.5 4.5 0 0 0-6.4 0L5 13.6a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2" />
+              </svg>
+              <span>{{ t('插入链接') }}</span>
+            </button>
+          </template>
         </div>
+      </div>
+    </Teleport>
+
+    <Teleport to=".app">
+      <div v-if="linkDialogOpen" class="table-picker-mask" @click.self="linkDialogOpen = false">
+        <section class="table-picker" role="dialog" aria-modal="true" :aria-label="t('插入链接')">
+          <header>
+            <strong>{{ t('插入链接') }}</strong>
+          </header>
+          <div class="table-picker-fields link-fields">
+            <label>
+              <span>{{ t('链接地址') }}</span>
+              <input
+                v-model="linkDraft"
+                type="url"
+                placeholder="https://"
+                spellcheck="false"
+                @keydown.enter.prevent="applyLink"
+              />
+            </label>
+          </div>
+          <footer>
+            <button class="ghost-btn" @click="linkDialogOpen = false">{{ t('取消') }}</button>
+            <button class="ghost-btn danger" @click="removeLink">{{ t('移除') }}</button>
+            <button class="ghost-btn primary" @click="applyLink">{{ t('确定') }}</button>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+
+    <!-- 表格工具：大纲专用精简版，只保留表格相关区块 -->
+    <Teleport to=".app">
+      <OutlineTableSheet v-if="adjustOpen" @close="adjustOpen = false" />
+    </Teleport>
+
+    <Teleport to=".app">
+      <NodeAdjustSheet v-if="imageToolsOpen" @close="imageToolsOpen = false" />
+    </Teleport>
+
+    <!-- 链接工具：与导图工具面板同一份区块 -->
+    <Teleport to=".app">
+      <div v-if="linkToolOpen" class="sheet-mask" @click.self="linkToolOpen = false">
+        <section class="settings-sheet" role="dialog" :aria-label="t('链接工具')">
+          <div class="sheet-grabber"></div>
+          <header class="sheet-head">
+            <h2>{{ t('链接工具') }}</h2>
+            <button class="icon-btn" :aria-label="t('关闭工具面板')" @click="linkToolOpen = false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          </header>
+          <div class="sheet-body">
+            <LinkToolBlock />
+          </div>
+        </section>
       </div>
     </Teleport>
 

@@ -619,6 +619,18 @@ export async function buildVectorPdfBase64(doc = state.doc) {
       )
       content.push('Q')
     }
+    if (options.strike) {
+      content.push('q')
+      stroke(options.color)
+      lineWidth(0.7)
+      const lineY = y + options.size * 0.32
+      content.push(
+        `${fmt(projectX(x))} ${fmt(projectY(lineY))} m ${fmt(
+          projectX(x + (options.width || 0))
+        )} ${fmt(projectY(lineY))} l S`
+      )
+      content.push('Q')
+    }
   }
 
   for (const node of layout.nodes) {
@@ -627,7 +639,7 @@ export async function buildVectorPdfBase64(doc = state.doc) {
     const branchColor = node.color || theme.primary
     const radius = isRoot ? 16 : isBranch ? 13 : 11
     const nodeFill = isRoot ? node.bg || theme.primary : isBranch ? node.bg || branchColor : node.bg || NODE_FILL
-    const nodeStroke = isRoot ? theme.primary : isBranch ? node.bg || branchColor : branchColor || NODE_BORDER
+    const nodeStroke = isRoot ? theme.primary : isBranch ? branchColor : branchColor || NODE_BORDER
     const strokeWidth = isRoot ? 2 : isBranch ? 1.5 : 1.3
     const baseColor = nodeTextColor(node, theme)
     const originX = node.x - node.w / 2
@@ -703,6 +715,7 @@ export async function buildVectorPdfBase64(doc = state.doc) {
             bold: segment.bold,
             italic: segment.italic,
             underline: segment.underline,
+            strike: segment.strike,
             letterSpacing: node.letterSpacing,
             width: segment.width,
           })
@@ -752,7 +765,9 @@ export async function buildVectorPdfBase64(doc = state.doc) {
                   ? x + cellWidth - cellPad - lineWidth
                   : x + cellWidth / 2 - lineWidth / 2
             const lineY =
-              y + cellHeight / 2 + (lineIndex - (lines.length - 1) / 2) * lineHeight
+              y +
+              (cell?.textOffsetY ?? cellHeight / 2 - (lines.length - 1) * lineHeight / 2) +
+              lineIndex * lineHeight
             let cursorX = lineX
             line.segments.forEach((segment) => {
               if (segment.text) {
@@ -761,6 +776,8 @@ export async function buildVectorPdfBase64(doc = state.doc) {
                   color: segment.color || theme.text,
                   bold: !!segment.bold,
                   italic: !!segment.italic,
+                  underline: !!segment.underline,
+                  strike: !!segment.strike,
                   width: segment.width,
                 })
               }

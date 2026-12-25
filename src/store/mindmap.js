@@ -144,6 +144,8 @@ export const editorSelection = reactive({ id: null, start: 0, end: 0 })
 export const historyFocus = reactive({ id: null, tick: 0 })
 // 大纲/画布共用的单元格编辑态：对齐等操作需要按当前单元格生效。
 export const cellSelection = reactive({ id: null, row: -1, col: -1 })
+// 最近一次落定的表格单元格：提交编辑后仍保留，供工具面板定位“当前行/当前列”。
+export const tableFocus = reactive({ id: null, row: 0, col: 0 })
 
 export const docClipboard = reactive({ doc: null })
 
@@ -290,7 +292,8 @@ function touch() {
 function commit(mutate, focusId = state.selectedId) {
   // 只读模式（打开已有文档的默认状态）下禁止一切结构性/内容修改。
   if (!state.doc || state.readOnly) return
-  pushHistorySnapshot(snapshot(), focusId)
+  // 步进会话（长按 +/-）期间不逐次落历史，结束时由 endStepBatch 补一条。
+  if (!stepBatchBase) pushHistorySnapshot(snapshot(), focusId)
   mutate()
   touch()
 }
@@ -304,6 +307,27 @@ export function pushHistory(focusId = state.selectedId) {
 export function recordHistory(baseSnapshot, focusId = state.selectedId) {
   if (!state.doc || state.readOnly) return
   pushHistorySnapshot(baseSnapshot || snapshot(), focusId)
+}
+
+// 长按步进会话：按住期间的所有修改共用一份起始快照，松手时只补一条撤销记录。
+let stepBatchBase = null
+let stepBatchFocus = null
+
+export function beginStepBatch() {
+  if (stepBatchBase || !state.doc) return
+  stepBatchBase = snapshot()
+  stepBatchFocus = state.selectedId
+}
+
+export function endStepBatch() {
+  const base = stepBatchBase
+  const focus = stepBatchFocus
+  stepBatchBase = null
+  stepBatchFocus = null
+  if (!base || !state.doc) return
+  // 一路按到边界、内容没变时不产生空记录。
+  if (snapshot() === base) return
+  pushHistorySnapshot(base, focus)
 }
 
 function ensureSelection() {
@@ -531,6 +555,17 @@ export function openDocument(id, options = {}) {
   state.history.length = 0
   state.future.length = 0
   state.view = 'editor'
+}
+
+/**
+ * 只把文档装载进编辑数据、不切换视图：文件列表里直接导出时使用，
+ * 避免为了导出而先打开导图页。真正的打开仍走 openDocument。
+ */
+export function loadDocumentForExport(id) {
+  const doc = state.docs.find((item) => item.id === id)
+  if (!doc) return false
+  state.doc = doc
+  return true
 }
 
 export function goHome() {
@@ -1443,6 +1478,12 @@ export function resizeTable(rows, cols, id = state.selectedId) {
           return value === 'left' || value === 'right' ? value : 'center'
         })
       ),
+      valigns: Array.from({ length: rowCount }, (_, r) =>
+        Array.from({ length: colCount }, (_, c) => {
+          const value = table.valigns?.[r]?.[c]
+          return value === 'top' || value === 'bottom' ? value : 'middle'
+        })
+      ),
     }
   }, id)
 }
@@ -1463,6 +1504,25 @@ export function setTableCellAlign(row, col, align, id = state.selectedId) {
     )
     aligns[r][c] = value
     hit.node.table = { ...table, aligns }
+  }, id)
+}
+
+export function setTableCellVAlign(row, col, valign, id = state.selectedId) {
+  const hit = findNode(id)
+  const table = hit?.node?.table
+  if (!table) return
+  const r = Math.max(0, Math.min(table.rows - 1, Math.round(Number(row) || 0)))
+  const c = Math.max(0, Math.min(table.cols - 1, Math.round(Number(col) || 0)))
+  const value = valign === 'top' || valign === 'bottom' ? valign : 'middle'
+  commit(() => {
+    const valigns = Array.from({ length: table.rows }, (_, rowIndex) =>
+      Array.from({ length: table.cols }, (_, colIndex) => {
+        const current = table.valigns?.[rowIndex]?.[colIndex]
+        return current === 'top' || current === 'bottom' ? current : 'middle'
+      })
+    )
+    valigns[r][c] = value
+    hit.node.table = { ...table, valigns }
   }, id)
 }
 
