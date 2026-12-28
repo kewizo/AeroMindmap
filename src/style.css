@@ -227,7 +227,13 @@ input:focus {
   position: relative;
   flex: 1;
   min-height: 0;
-  overflow: hidden;
+  /*
+   * clip 而不是 hidden：hidden 仍然是可滚动容器，浏览器为「把焦点元素滚进可视区」
+   * 会偷偷给画布写入 scrollLeft/scrollTop。编辑表格边缘单元格时这会把 SVG 点阵背景
+   * 推走，露出没有点阵、也没有事件处理器的空白条，同时把格式栏一起顶偏。
+   * clip 不建立滚动容器，彻底断掉这条隐式滚动链路。
+   */
+  overflow: clip;
   background: var(--canvas);
   /* 阻止 iOS 双击缩放与长按菜单干扰节点双击/长按手势 */
   touch-action: none;
@@ -2453,7 +2459,8 @@ kbd {
   z-index: 18;
   top: 10px;
   left: 50%;
-  transform: translateX(-50%);
+  /* 与顶部栏共用同一份键盘避让补偿：visualViewport 被平移时格式栏跟着贴住可视区顶部 */
+  transform: translateX(-50%) translateY(var(--app-offset, 0px));
   display: flex;
   align-items: center;
   gap: 3px;
@@ -3596,6 +3603,12 @@ kbd {
   overflow: clip;
   /* 键盘遮挡的高度由正文滚动区自己吃掉，标题栏和格式栏保持不动 */
   padding-bottom: var(--kb-inset, 0px);
+  /*
+   * 和 .topbar 用同一份 --app-offset：iOS 键盘把 visualViewport 整体下移时，
+   * 只补偿标题栏会让正文区（含格式栏）留在页面原坐标、跑到可视区上方被遮住。
+   * 正文区跟着补偿，格式栏才与文件标题真正处于同一层、始终常驻可见。
+   */
+  transform: translateY(var(--app-offset, 0px));
   background: var(--canvas);
 }
 

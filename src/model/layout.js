@@ -2140,6 +2140,71 @@ export function computeLayout(root, options = {}) {
     }
   }
 
+  // ---- 同级节点文字首字对齐 ----
+  // 卡片宽度由文字撑开、文字默认居中，所以同一父节点下的子节点虽然竖着排成一列，
+  // 首行文字的起点却各不相同（首行越短越靠右）。这里以「首行文字左边缘」为基准，
+  // 把同一父节点、同一侧的子节点对齐到同一条竖线上；整棵子树一起平移，分支形状不变。
+  function textStartOf(record) {
+    const line = record.textBlocks?.[0]?.lines?.[0]
+    if (!line) return null
+    const align = line.align || record.align || 'center'
+    if (align === 'left') return record.x - record.w / 2 + PAD_X
+    if (align === 'right') return record.x + record.w / 2 - PAD_X - line.width
+    return record.x - line.width / 2
+  }
+
+  function shiftSubtree(node, dx) {
+    const record = byId.get(node.id)
+    if (!record) return
+    record.x += dx
+    if (isCollapsed(node)) return
+    for (const child of node.children || []) shiftSubtree(child, dx)
+  }
+
+  function alignSiblingTextStarts(parent) {
+    if (isCollapsed(parent) || !parent.children?.length) return
+    // 左右两侧各自成列，不能跨父节点的两侧互相拉齐。
+    const groups = new Map()
+    for (const child of parent.children) {
+      const record = byId.get(child.id)
+      if (!record) continue
+      const key = record.side || 0
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push({ node: child, record })
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue
+      let target = Number.POSITIVE_INFINITY
+      for (const item of group) {
+        const start = textStartOf(item.record)
+        if (start != null && start < target) target = start
+      }
+      if (!Number.isFinite(target)) continue
+      const parentRecord = byId.get(parent.id)
+      for (const item of group) {
+        const start = textStartOf(item.record)
+        if (start == null) continue
+        let dx = target - start
+        if (Math.abs(dx) < 0.5) continue
+        // 只往父节点方向收，且保留最小间距，避免首行极短时卡片压到父节点上。
+        if (parentRecord) {
+          const side = item.record.side || 1
+          const minGap = 22
+          const parentEdge = parentRecord.x + side * (parentRecord.w / 2)
+          const limit = parentEdge + side * (minGap + item.record.w / 2)
+          dx = side > 0 ? Math.max(dx, limit - item.record.x) : Math.min(dx, limit - item.record.x)
+        }
+        if (Math.abs(dx) < 0.5) continue
+        shiftSubtree(item.node, dx)
+      }
+    }
+    for (const child of parent.children) alignSiblingTextStarts(child)
+  }
+
+  if (mode === 'both' || mode === 'left' || mode === 'right' || mode === 'logic') {
+    alignSiblingTextStarts(root)
+  }
+
   const edges = []
   const edgeObstacles = nodes.map((node) => ({ id: node.id, rect: expandNodeRect(node, -2) }))
   const rectBoundary = (node, angle) => {

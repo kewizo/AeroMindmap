@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { t } from '../i18n'
 import { clickStep, pressStep } from '../utils/stepPress'
 import { editorActions } from '../editor/bridge'
@@ -16,6 +16,20 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['apply'])
+
+const barEl = ref(null)
+
+// 颜色/底色色块在栏的最右侧，选完后主动把格式栏收回最左，
+// 用户可以直接继续调字号、对齐，不用再手动拖回来。
+function resetBarScroll() {
+  if (barEl.value) barEl.value.scrollLeft = 0
+}
+
+// nextTick 覆盖本次 DOM patch，再补一帧覆盖 WebView 的尺寸收敛。
+function resetBarScrollSoon() {
+  nextTick(resetBarScroll)
+  requestAnimationFrame(resetBarScroll)
+}
 
 const TEXT_COLORS = ['#1F2A44', '#2563EB', '#EAB308', '#DC2626', '#16A34A', '#EC4899']
 const BG_COLORS = ['', '#FFFFFF', '#EEF4FF', '#FFF3E0', '#E8FBF3', '#FDE8EE', '#F3EDFF', '#FFF9C4']
@@ -99,6 +113,8 @@ function isColorActive(color) {
 
 function apply(type, value) {
   emit('apply', { type, value })
+  // 选完字体颜色/底色后格式栏回到最左。
+  if (type === 'color' || type === 'bg') resetBarScrollSoon()
 }
 
 // 工具栏按下时告知画布保持编辑态与选区，避免按钮抢焦点导致刚选中的文字丢失。
@@ -155,7 +171,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="format-bar" data-format-bar role="toolbar" :aria-label="t('节点格式')" @pointerdown="onInteract">
+  <div
+    ref="barEl"
+    class="format-bar"
+    data-format-bar
+    role="toolbar"
+    :aria-label="t('节点格式')"
+    @pointerdown="onInteract"
+  >
     <slot name="leading"></slot>
     <button
       class="fmt-btn strong"

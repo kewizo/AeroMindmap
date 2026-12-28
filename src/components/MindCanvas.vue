@@ -1628,7 +1628,10 @@ function startNodeDrag(event, info) {
   document.body.classList.add('node-dragging')
   isPanning.value = false
   panState = null
-  pointers.clear()
+  // 注意：不要在这里 clear() 指针集合。从节点上起手的捏合，第一指往往先移动
+  // 超过 6px 触发节点拖动；若此刻清空 pointers，第二指落下时会被当成「第一根手指」，
+  // 捏合永远凑不齐两指，表现就是「从节点上捏合无反应」。保留集合后第二指落下
+  // 仍能进入 pinch 分支（并顺手 endDragState 结束这次拖动）。
   nodeTap = null
   clearNodeLongPress()
   refreshDragFromPointer()
