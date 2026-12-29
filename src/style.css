@@ -29,6 +29,9 @@
   --shadow-soft: 0 1px 2px rgba(29, 40, 76, 0.04);
   --topbar-h: 50px;
   --bottom-bar-space: 88px;
+  /* 节点文字的字体栈：布局测量与卡片渲染共用这一处，避免两边字体不一致 */
+  --node-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', sans-serif;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', 'Noto Sans SC', sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -277,6 +280,8 @@ input:focus {
   box-sizing: border-box;
   transform: translate(-50%, -50%);
   pointer-events: none;
+  /* 与布局测量共用同一字体栈（变量只在一处声明） */
+  font-family: var(--node-font);
 }
 
 .node-card-text {

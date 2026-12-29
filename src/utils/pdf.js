@@ -1,4 +1,4 @@
-import { computeLayout, NODE_PAD_X, relationRoutes } from '../model/layout'
+import { computeLayout, NODE_PAD_X, nodeFontStack, relationRoutes } from '../model/layout'
 import { settings, state, THEMES } from '../store/mindmap'
 import { t } from '../i18n'
 
@@ -6,8 +6,7 @@ const NODE_FILL = '#F6F7F9'
 const NODE_BORDER = 'rgba(23, 26, 43, 0.16)'
 const BRANCH_TEXT = '#FFFFFF'
 const HIGHLIGHT_FILL = '#FDE047'
-const FONT_STACK =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif'
+const FONT_STACK = nodeFontStack()
 const MAX_PAGE_POINTS = 14400
 // 图片按原图分辨率嵌入，只做单边/总像素上限保护：手机 4096，桌面 12000。
 // 只要原图在上限内就原样嵌入（JPEG 直接原字节），不再降到 1600px 重编码。

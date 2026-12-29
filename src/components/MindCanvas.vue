@@ -1,4 +1,4 @@
-<script setup>
+﻿<script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   computeLayout,
@@ -100,6 +100,10 @@ const INLINE_MEDIA_SELECTOR = '[data-inline-media]'
 const HIGHLIGHT_FILL = '#FDE047'
 
 const view = reactive({ x: 0, y: 0, k: 1 })
+
+// 渲染层自校正：CSS/字体回退与测量不一致时，用卡片实测字形宽覆盖布局宽度。
+// 只影响显示层（通过布局参数重算，分支线端点同步跟随），不改文档数据。
+const textWidthFixes = ref(new Map())
 // 手势期间直接改写外层 <g> 的 transform，避免每帧触发整棵节点树的 Vue 重渲染。
 // 刻意不用响应式标记，避免标记变化本身又触发一次整树渲染把临时 transform 覆盖掉。
 let viewTransient = false
@@ -163,6 +167,8 @@ const layout = computed(() =>
       220,
       Math.min(560, Math.round(viewportWidth.value * 0.8))
     ),
+    // 显示层实测宽度覆盖（自校正），仅在渲染后测得与布局不一致时存在。
+    textWidths: textWidthFixes.value,
   })
 )
 
@@ -1106,6 +1112,89 @@ function sceneTransform(next) {
 // 回退开关：置 false 即恢复旧的 SVG 节点渲染。
 const useDomCards = ref(true)
 const cardLayerRef = ref(null)
+let widthFixPass = 0
+let widthFixTimer = 0
+let widthFixApplying = false
+
+function readLayerScale() {
+  const el = cardLayerRef.value
+  if (!el || typeof getComputedStyle === 'undefined') return 1
+  const transform = getComputedStyle(el).transform || ''
+  const matrix = transform.match(/matrix(3d)?\(([^)]+)\)/)
+  if (matrix) {
+    const first = Number(matrix[2].split(',')[0])
+    if (Number.isFinite(first) && first > 0) return first
+  }
+  return 1
+}
+
+// 逐行量卡片真实字形宽；与布局宽度差 > 0.5px 时把实测值交回布局重算（含分支线）。
+function syncRenderedTextWidths() {
+  const layer = cardLayerRef.value
+  if (!layer || typeof document === 'undefined') return
+  const scale = readLayerScale() || 1
+  const next = new Map(textWidthFixes.value)
+  let changed = false
+  for (const card of layer.querySelectorAll('.node-card[data-node-id]')) {
+    if (card.classList.contains('node-card-ghost')) continue
+    const id = card.getAttribute('data-node-id')
+    const record = layout.value.byId.get(id)
+    if (!record || !(record.textWidth > 0)) continue
+    let measured = 0
+    for (const line of card.querySelectorAll('.node-card-line')) {
+      const range = document.createRange()
+      range.selectNodeContents(line)
+      const rect = range.getBoundingClientRect()
+      if (rect.width > measured) measured = rect.width
+    }
+    if (!(measured > 0)) continue
+    measured /= scale
+    const current = next.has(id) ? next.get(id) : record.textWidth
+    if (Math.abs(measured - current) > 0.5) {
+      next.set(id, measured)
+      changed = true
+    }
+  }
+  if (changed && widthFixPass < 3) {
+    widthFixPass += 1
+    widthFixApplying = true
+    textWidthFixes.value = next
+    nextTick(() => scheduleTextWidthSync())
+  }
+}
+
+function scheduleTextWidthSync() {
+  // 用宏任务而不是 rAF：后台/旧内核里 rAF 可能不触发，测量会被无限推迟。
+  if (typeof window === 'undefined' || widthFixTimer) return
+  widthFixTimer = setTimeout(() => {
+    widthFixTimer = 0
+    syncRenderedTextWidths()
+  }, 0)
+}
+
+// 文档/布局模式变化时重置自校正，允许新一轮最多 3 次收敛。
+watch(
+  () =>
+    `${state.doc?.id || ''}|${docSettings.value.layout || ''}|${layout.value.nodes.length}|${state.doc?.root?.id || ''}`,
+  () => {
+    widthFixPass = 0
+    textWidthFixes.value = new Map()
+    nextTick(() => scheduleTextWidthSync())
+  }
+)
+
+// 布局一变就复测；若是自校正本身触发的重算，则不重置轮次，避免自激循环。
+watch(
+  () => layout.value,
+  () => {
+    if (widthFixApplying) {
+      widthFixApplying = false
+    } else {
+      widthFixPass = 0
+    }
+    nextTick(() => scheduleTextWidthSync())
+  }
+)
 
 function domCard(node) {
   // 文字、图片、表格都由同一张 DOM 卡片渲染，编辑态直接在这张卡片里原地接管。
@@ -3161,6 +3250,9 @@ onMounted(() => {
   editorActions.refreshTable = refreshEditingTable
   paintScene(view)
   requestAnimationFrame(() => fitView())
+  nextTick(() => scheduleTextWidthSync())
+  // 字体真正加载完成后复测一次，避免首屏用回退字体量出的宽度留在卡片上。
+  document.fonts?.ready?.then(() => scheduleTextWidthSync()).catch(() => {})
 })
 
 onBeforeUnmount(() => {
@@ -3178,6 +3270,7 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', scheduleEditorLift)
   window.visualViewport?.removeEventListener('scroll', scheduleEditorLift)
   if (editorLiftRaf) cancelAnimationFrame(editorLiftRaf)
+  if (widthFixTimer) clearTimeout(widthFixTimer)
   window.removeEventListener('pointermove', onGlobalPointerMove)
   window.removeEventListener('pointerup', onGlobalPointerUp)
   window.removeEventListener('pointercancel', onGlobalPointerUp)
@@ -3617,6 +3710,7 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack, focusNodeById })
         <div
           v-if="domCard(node)"
           class="node-card"
+          :data-node-id="node.id"
           :class="{
             selected: node.id === state.selectedId,
             'is-editing': state.editingId === node.id,
@@ -3887,3 +3981,6 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack, focusNodeById })
     </div>
   </div>
 </template>
+
+
+

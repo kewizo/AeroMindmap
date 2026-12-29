@@ -7,6 +7,7 @@ import {
   CELL_TEXT_FONT,
   computeLayout,
   NODE_PAD_X,
+  nodeFontStack,
   relationRoutes,
 } from '../model/layout'
 import { richToMarkdown } from '../model/rich'
@@ -16,8 +17,8 @@ import { buildVectorPdfBase64 } from './pdf'
 import { buildXmindBlob } from './xmind'
 import { createZip } from './zip'
 
-const FONT_STACK =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif'
+// 字体栈唯一来源是 layout 里的 --node-font（卡片/测量/导出共用）。
+const FONT_STACK = nodeFontStack()
 const FONT_STACK_SVG = FONT_STACK.replace(/"/g, "'")
 const HIGHLIGHT_FILL = '#FDE047'
 

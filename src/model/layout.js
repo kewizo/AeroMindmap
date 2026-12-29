@@ -133,8 +133,17 @@ export const NODE_PAD_X = 14
 export const NODE_PAD_Y = 10
 export const LINE_H = 20
 
-const FONT_STACK =
+// 字体栈唯一来源：优先读 CSS 变量 --node-font（卡片渲染与测量共用同一处声明），
+// 无 DOM 环境时退回同一份常量，避免两边各写一份字体导致测量与渲染不一致。
+export const NODE_FONT_FALLBACK =
   '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif'
+
+export function nodeFontStack() {
+  if (typeof document === 'undefined' || !document.documentElement) return NODE_FONT_FALLBACK
+  const value = getComputedStyle(document.documentElement).getPropertyValue('--node-font')
+  return String(value || '').trim() || NODE_FONT_FALLBACK
+}
+
 const FONT = 14
 const ROOT_FONT = 17
 const PAD_X = NODE_PAD_X
@@ -144,18 +153,80 @@ const ROOT_MIN_W = 108
 const ROOT_H = 52
 const NODE_MIN_H = 40
 
+let domMeasurer = null
+let domMeasureSpan = null
 let measureCtx = null
 const widthCache = new Map()
+const renderedWidthCache = new Map()
+
+function ensureDomMeasurer() {
+  if (typeof document === 'undefined' || !document.body) return null
+  if (!domMeasurer) {
+    domMeasurer = document.createElement('div')
+    domMeasurer.setAttribute('aria-hidden', 'true')
+    domMeasurer.style.cssText =
+      'position:absolute;left:-99999px;top:0;visibility:hidden;pointer-events:none;contain:layout style;white-space:pre;'
+    domMeasureSpan = document.createElement('span')
+    domMeasureSpan.className = 'text-measure-line'
+    domMeasureSpan.style.cssText = 'display:inline-block;white-space:pre;'
+    domMeasurer.appendChild(domMeasureSpan)
+    document.body.appendChild(domMeasurer)
+  }
+  return domMeasureSpan
+}
+
+/**
+ * DOM 测量：与 .node-card-line 完全相同的字体族/字号/字重/字距/white-space，
+ * 用 Range 量字形范围宽度（与渲染后卡片上的量法一致）。
+ * 返回 null 表示当前环境没有 DOM（SSR/单测），调用方退回 SVG/canvas 兜底。
+ */
+export function measureDomText(text, size, weight = 500, letterSpacing = 0) {
+  const span = ensureDomMeasurer()
+  if (!span) return null
+  const content = String(text ?? '')
+  if (!content) return 0
+  span.style.fontFamily = nodeFontStack()
+  span.style.fontSize = `${size}px`
+  span.style.fontWeight = String(weight)
+  span.style.letterSpacing = `${letterSpacing}px`
+  span.style.lineHeight = '1'
+  span.textContent = content
+  const range = document.createRange()
+  range.selectNodeContents(span)
+  const rect = range.getBoundingClientRect()
+  const width = rect.width || rect.right - rect.left
+  return Number.isFinite(width) && width > 0 ? width : null
+}
+
+/** 行盒高度实测：与卡片 inline line-height 同一引擎、同一字体。 */
+export function measureDomLineHeight(size, weight, lineHeightPx) {
+  const span = ensureDomMeasurer()
+  if (!span) return null
+  span.style.fontFamily = nodeFontStack()
+  span.style.fontSize = `${size}px`
+  span.style.fontWeight = String(weight)
+  span.style.letterSpacing = '0px'
+  span.style.lineHeight = `${lineHeightPx}px`
+  span.textContent = '中Ag'
+  const height = span.getBoundingClientRect().height
+  return Number.isFinite(height) && height > 0 ? height : null
+}
+
+function measureWithCanvas(str, size, weight) {
+  if (typeof document === 'undefined') return 0
+  if (!measureCtx) {
+    measureCtx = document.createElement('canvas').getContext('2d')
+  }
+  measureCtx.font = `${weight} ${size}px ${nodeFontStack()}`
+  return measureCtx.measureText(str).width
+}
 
 function measure(str, size, weight = 500) {
   const key = `${size}|${weight}|${str}`
   const cached = widthCache.get(key)
   if (cached !== undefined) return cached
-  if (!measureCtx) {
-    measureCtx = document.createElement('canvas').getContext('2d')
-  }
-  measureCtx.font = `${weight} ${size}px ${FONT_STACK}`
-  const width = measureCtx.measureText(str).width
+  const domWidth = measureDomText(str, size, weight, 0)
+  const width = domWidth === null ? measureWithCanvas(str, size, weight) : domWidth
   if (widthCache.size > 4000) widthCache.clear()
   widthCache.set(key, width)
   return width
@@ -163,11 +234,34 @@ function measure(str, size, weight = 500) {
 
 let svgMeasurer = null
 let svgMeasureText = null
-const renderedWidthCache = new Map()
+
+function measureWithSvg(text, size, weight, letterSpacing) {
+  if (typeof document === 'undefined' || !document.body) return null
+  if (!svgMeasurer) {
+    svgMeasurer = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svgMeasurer.setAttribute('width', '0')
+    svgMeasurer.setAttribute('height', '0')
+    svgMeasurer.setAttribute(
+      'style',
+      'position:absolute;left:-9999px;top:-9999px;overflow:hidden;opacity:0;pointer-events:none;'
+    )
+    svgMeasureText = document.createElementNS('http://www.w3.org/2000/svg', 'text')
+    svgMeasureText.setAttribute('xml:space', 'preserve')
+    svgMeasurer.appendChild(svgMeasureText)
+    document.body.appendChild(svgMeasurer)
+  }
+  svgMeasureText.setAttribute(
+    'style',
+    `font-family:${nodeFontStack()};white-space:pre;font-size:${size}px;font-weight:${weight};letter-spacing:${letterSpacing}px;`
+  )
+  svgMeasureText.textContent = text
+  const width = svgMeasureText.getComputedTextLength()
+  return Number.isFinite(width) ? width : null
+}
 
 /**
- * 用与 SVG 渲染完全一致的字体、字号、字重、letter-spacing 测量宽度。
- * 优先使用隐藏 SVG 文本的 getComputedTextLength，保证与画布/导出的文本排版一致。
+ * 文本宽度：DOM（与卡片同一引擎/字体）优先，SVG getComputedTextLength 次之，canvas 兜底。
+ * Android 上 SVG 与 DOM 的字体回退可能不同，所以 SVG 只作为没有 DOM 时的兜底。
  */
 function measureRendered(text, size, weight, letterSpacing) {
   const content = String(text ?? '')
@@ -176,38 +270,17 @@ function measureRendered(text, size, weight, letterSpacing) {
   const cached = renderedWidthCache.get(key)
   if (cached !== undefined) return cached
 
-  let width = null
-  if (typeof document !== 'undefined' && document.body) {
-    if (!svgMeasurer) {
-      svgMeasurer = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-      svgMeasurer.setAttribute('width', '0')
-      svgMeasurer.setAttribute('height', '0')
-      svgMeasurer.setAttribute(
-        'style',
-        'position:absolute;left:-9999px;top:-9999px;overflow:hidden;opacity:0;pointer-events:none;'
-      )
-      svgMeasureText = document.createElementNS('http://www.w3.org/2000/svg', 'text')
-      svgMeasureText.setAttribute('xml:space', 'preserve')
-      svgMeasureText.setAttribute('style', `font-family:${FONT_STACK};white-space:pre;`)
-      svgMeasurer.appendChild(svgMeasureText)
-      document.body.appendChild(svgMeasurer)
-    }
-    svgMeasureText.setAttribute('font-size', String(size))
-    svgMeasureText.setAttribute('font-weight', String(weight))
-    svgMeasureText.setAttribute('letter-spacing', String(letterSpacing))
-    svgMeasureText.textContent = content
-    width = svgMeasureText.getComputedTextLength()
-  }
-
+  let width = measureDomText(content, size, weight, letterSpacing)
+  if (width === null) width = measureWithSvg(content, size, weight, letterSpacing)
   if (width === null || !Number.isFinite(width)) {
-    width = measure(content, size, weight) + letterSpacing * Array.from(content).length
+    width = measureWithCanvas(content, size, weight) + letterSpacing * Array.from(content).length
   }
   if (renderedWidthCache.size > 4000) renderedWidthCache.clear()
   renderedWidthCache.set(key, width)
   return width
 }
 
-// 供只读表格等场景按真实字体测量文本宽度，保证对齐位置与 SVG 渲染一致。
+// 供只读表格等场景按真实字体测量文本宽度，保证对齐位置与渲染一致。
 export function measureRenderedWidth(text, size, weight = 500, letterSpacing = 0) {
   return measureRendered(text, size, weight, letterSpacing)
 }
@@ -1567,6 +1640,8 @@ export function horizontalEdgePath(parent, child, edgeStyle = 'curve', side = 1)
 
 export function computeLayout(root, options = {}) {
   const mode = options.mode || 'both'
+  // 渲染层自校正：按节点传入实测内容宽（display-only，不改文档数据）。
+  const textWidthOverrides = options.textWidths || null
   const edgeStyle = options.edge || 'curve'
   const colorMode = options.colorMode || 'color'
   const solidColor = options.primary || BRANCH_COLORS[0]
@@ -1589,7 +1664,8 @@ export function computeLayout(root, options = {}) {
   const cache = new Map()
 
   function sizeOf(node, depth) {
-    const key = `${node.id}|${depth}`
+    const widthFix = textWidthOverrides && typeof textWidthOverrides.get === 'function' ? textWidthOverrides.get(node.id) : null
+    const key = `${node.id}|${depth}|${Number.isFinite(widthFix) ? widthFix : ''}`
     const cached = cache.get(key)
     if (cached) return cached
     const base = resolveBase(node, depth)
@@ -1804,6 +1880,8 @@ export function computeLayout(root, options = {}) {
       )
       if (!hasText) continue
       textWidth = Math.max(textWidth, ...lines.map((line) => line.width))
+      // 渲染层实测覆盖：只在显示层把卡片宽对齐到真实字形宽度。
+      if (Number.isFinite(widthFix) && widthFix > 0) textWidth = widthFix
       content.push({ type: 'text', lines })
     }
 
@@ -1817,6 +1895,11 @@ export function computeLayout(root, options = {}) {
       }
     }
     lineHeight = Math.round(maxRunFont * base.lineSpacing)
+    // 行盒高度以 DOM 实测为准（与卡片 line-height 同一引擎、同一字体），差 0.5px 以上才采用。
+    const measuredLineHeight = measureDomLineHeight(maxRunFont, 500, lineHeight)
+    if (measuredLineHeight && Math.abs(measuredLineHeight - lineHeight) > 0.5) {
+      lineHeight = Math.max(1, Math.round(measuredLineHeight))
+    }
 
     const blockGap = 8
     const contentHeight = content.reduce((total, block, index) => {
@@ -1933,6 +2016,7 @@ export function computeLayout(root, options = {}) {
       textBlocks,
       mediaBlocks,
       lineHeight,
+      textWidth,
       base,
       images: imageRects,
       image: imageRects[0] || null,
@@ -1967,6 +2051,7 @@ export function computeLayout(root, options = {}) {
       textBlocks: size.textBlocks,
       mediaBlocks: size.mediaBlocks,
       lineHeight: size.lineHeight,
+      textWidth: size.textWidth || 0,
       fontSize: size.base.fontSize,
       bold: size.base.bold,
       italic: size.base.italic,
@@ -2381,4 +2466,5 @@ export function computeLayout(root, options = {}) {
     bounds: { minX, minY, maxX, maxY },
   }
 }
+
 
