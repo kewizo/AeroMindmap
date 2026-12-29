@@ -521,11 +521,13 @@ export async function buildVectorPdfBase64(doc = state.doc) {
 
   const imageCache = new Map()
   for (const node of layout.nodes) {
-    if (!node.image?.src || imageCache.has(node.image.src)) continue
-    try {
-      imageCache.set(node.image.src, await preparePdfImage(node.image.src, theme.canvas))
-    } catch {
-      imageCache.set(node.image.src, null)
+    for (const image of node.images || (node.image ? [node.image] : [])) {
+      if (!image?.src || imageCache.has(image.src)) continue
+      try {
+        imageCache.set(image.src, await preparePdfImage(image.src, theme.canvas))
+      } catch {
+        imageCache.set(image.src, null)
+      }
     }
   }
   const imageList = []
@@ -653,13 +655,14 @@ export async function buildVectorPdfBase64(doc = state.doc) {
     content.push('B')
     content.push('Q')
 
-    if (node.image?.src && imageIndex.has(node.image.src)) {
-      const index = imageIndex.get(node.image.src)
+    for (const image of node.images || (node.image ? [node.image] : [])) {
+      if (!image?.src || !imageIndex.has(image.src)) continue
+      const index = imageIndex.get(image.src)
       content.push('q')
       content.push(
-        `${fmt(node.image.w * scale)} 0 0 ${fmt(node.image.h * scale)} ${fmt(
-          projectX(node.x + node.image.x)
-        )} ${fmt(projectY(node.y + node.image.y + node.image.h))} cm /Im${index} Do`
+        `${fmt(image.w * scale)} 0 0 ${fmt(image.h * scale)} ${fmt(
+          projectX(node.x + image.x)
+        )} ${fmt(projectY(node.y + image.y + image.h))} cm /Im${index} Do`
       )
       content.push('Q')
     }

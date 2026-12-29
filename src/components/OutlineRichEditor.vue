@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { splitRichLines, splitRichMedia } from '../model/rich'
+import { resolveImageGroup } from '../model/layout'
 import {
   cellSelection,
   findNode,
@@ -9,6 +10,7 @@ import {
   removeNodeImage,
   removeNodeTable,
   select,
+  selectImage,
   setNodeRichLive,
   setNodeTextLive,
   setTableCell,
@@ -70,9 +72,13 @@ const tableSignature = computed(() => {
     : ''
 })
 
-const structureKey = computed(
-  () => `${props.node.id}|${props.node.image?.src || ''}|${tableSignature.value}`
-)
+const structureKey = computed(() => {
+  const images = props.node.images || []
+  const imageKey = images.map((item) => `${item.src?.length || 0}:${item.w}x${item.h}`).join(',')
+  const focus = state.imageFocus.nodeId === props.node.id ? state.imageFocus.index : -1
+  const size = `${props.node.imageLayout || 'vertical'}:${props.node.imageSize || 0}:${focus}`
+  return `${props.node.id}|${imageKey}|${size}|${tableSignature.value}`
+})
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -99,15 +105,22 @@ function currentModel() {
 }
 
 function inlineImageHtml(node, avail) {
-  const image = node.image
-  if (!image?.src) return ''
-  const naturalW = Math.max(1, Number(image.w) || 1)
-  const naturalH = Math.max(1, Number(image.h) || 1)
-  const maxW = Math.min(props.depth === 0 ? 208 : 184, Math.max(24, avail - 2))
-  const requested = Number(image.displayW) || naturalW
-  const width = Math.max(24, Math.min(maxW, requested))
-  const height = (width * naturalH) / naturalW
-  return `<span class="inline-media inline-media-image" data-inline-media="image" data-node-id="${escapeHtml(node.id)}" contenteditable="false"><img src="${escapeHtml(image.src)}" alt="" draggable="false" style="width:${width}px;height:${height}px"></span>`
+  const group = resolveImageGroup(node, { cap: props.depth === 0 ? 312 : 276 })
+  if (!group.items.length) return ''
+  // 行内可用宽度不足时整组等比收敛：统一尺寸（同宽/同高）与相对比例都不变。
+  const scale = Math.min(1, Math.max(80, avail - 2) / Math.max(1, group.width))
+  const gap = Math.max(2, Math.round(group.gap * scale))
+  const focus = state.imageFocus.nodeId === node.id ? state.imageFocus.index : -1
+  const images = group.items
+    .map((item, index) => {
+      const width = Math.max(8, Math.round(item.w * scale))
+      const height = Math.max(8, Math.round(item.h * scale))
+      const selected = index === focus ? ' is-selected' : ''
+      return `<img class="outline-inline-image${selected}" data-image-index="${index}" src="${escapeHtml(item.src)}" alt="" draggable="false" style="width:${width}px;height:${height}px">`
+    })
+    .join('')
+  const direction = group.layout === 'horizontal' ? 'row' : 'column'
+  return `<span class="inline-media inline-media-image inline-media-group" data-inline-media="image" data-node-id="${escapeHtml(node.id)}" data-image-layout="${group.layout}" contenteditable="false" style="flex-direction:${direction};gap:${gap}px">${images}</span>`
 }
 
 function inlineTableHtml(node, avail) {
@@ -583,7 +596,7 @@ function removeMediaElement(el) {
   }
   el.remove()
   skipStructureRefresh = true
-  if (type === 'image') removeNodeImage(props.node.id)
+  if (type === 'image') removeNodeImage(props.node.id, 0)
   else if (type === 'table') removeNodeTable(props.node.id)
   syncRich()
   nextTick(() => editorRef.value?.focus())
@@ -595,7 +608,7 @@ function removeAllMedia() {
   el.querySelectorAll(INLINE_MEDIA_SELECTOR).forEach((item) => item.remove())
   skipStructureRefresh = true
   const model = currentModel()
-  if (model.image) removeNodeImage(props.node.id)
+  if (model.image) removeNodeImage(props.node.id, 0)
   if (model.table) removeNodeTable(props.node.id)
   el.focus()
   setCaretAt(el, el.childNodes.length)
@@ -667,10 +680,23 @@ function onKeyDown(event) {
 }
 
 function onPointerDown(event) {
-  if (props.readonly) return
   const target = event.target
   if (!(target instanceof Element)) return
   if (!editorRef.value?.contains(target)) return
+  // 大纲里的多张图片：点击任意一张即选中它，图片工具随后只作用于这张。
+  const image = target.closest('.outline-inline-image')
+  if (image) {
+    const model = currentModel()
+    const index = Number(image.dataset.imageIndex)
+    if (model && Number.isFinite(index)) {
+      event.preventDefault()
+      event.stopPropagation()
+      select(model.id)
+      selectImage(model.id, index)
+    }
+    return
+  }
+  if (props.readonly) return
   const handle = target.closest('[data-table-handle]')
   if (handle) {
     event.preventDefault()

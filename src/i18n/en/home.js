@@ -170,11 +170,22 @@ export default {
   '全局撤销 / 重做覆盖编辑、表格与样式修改。': 'Global undo / redo covers edits, tables, and style changes.',
   文字格式: 'Text formatting',
   '格式栏与底部「＋」面板可设置加粗、斜体、下划线、字号、文字颜色与节点背景。': 'The format bar and the + panel set bold, italic, underline, font size, text color, and node background.',
+  '字体颜色与底色打开同一个调色板：色相 × 明度的颜色网格，可输入 #RRGGBB、hex 片段或 rgb(…) 搜索，回车即可定位。':
+    'Text color and fill open the same palette: a hue-by-lightness grid, searchable by #RRGGBB, a hex fragment, or rgb(…); press Enter to jump to the match.',
+  '调色板点「确定」才生效，取消不改变内容，生效后不退出编辑；下方「最近使用」记住 5 个颜色，重开应用仍在。':
+    'A color applies only after you tap OK, and editing continues afterwards; Cancel changes nothing. The 5 most recent colors are remembered across launches.',
   '字号、字间距、行间距、行高与列宽的 ＋/− 支持长按连续调整，松手即停，一次长按只记一条撤销。': 'Hold + / − on font size, letter spacing, line spacing, row height, or column width to repeat; release to stop, and one hold records a single undo step.',
   '对齐按段落生效，同一节点内可以逐行设置左 / 中 / 右。': 'Alignment is per paragraph, so one node can mix left, center, and right lines.',
   '文档设置里可关闭自动换行，让长文本按内容的单行宽度展示。': 'Turn off auto wrap in document settings to keep long text on one line at its natural width.',
   图片与表格: 'Images and tables',
-  '底部工具栏 ＋ 可插入图片或表格；图片宽度在工具面板里调整，导出时保持同一比例。': 'Insert images or tables from + on the bottom toolbar; image width is adjusted in the tools panel and keeps the same ratio on export.',
+  '底部工具栏 ＋ 可插入图片或表格，图片支持多选：一次选多张会按顺序追加到节点，节点里可有多张图，默认纵向堆叠、各自按比例缩放。':
+    'The bottom + inserts images or tables. Image picking is multi-select: several files are appended to the node in order, and a node can hold multiple images stacked vertically by default, each keeping its own ratio.',
+  '图片工具里的「排列方式」可切垂直 / 水平：多张图且未单独选中某张时生效。垂直时所有图片同宽、水平时所有图片同高，尺寸滑块调的就是这个统一值，整组等比缩放，不重叠也不溢出节点；切换可撤销。':
+    'Arrangement in the image tools switches vertical / horizontal and applies when the node has several images and none is individually selected. Vertical keeps all images at one width, horizontal keeps them at one height; the size slider edits that shared value so the whole group scales proportionally without overlap or overflow, and the switch is undoable.',
+  '大纲里一个节点的所有图片都会显示：点任意一张即可选中（主色描边），此时删除只作用于这一张；排列方式与尺寸调整跟导图共用同一份设置。':
+    'The outline shows every image in a node. Tap any image to select it (primary outline) so removal targets only that one, while arrangement and size share the same settings as the map.',
+  '点节点里的某张图片可单独选中它（描边高亮），此时工具面板的尺寸与删除只作用于这张；没有选中图片时作用于全部。再点一次已选中的图片可放大查看。':
+    'Tap an image in a node to select just that one (outlined); the tools panel then resizes or deletes only it, while nothing selected applies to all images. Tapping the selected image again opens the large view.',
   '双击带表格的节点即可编辑单元格，点击单元格可原地改字。': 'Double-tap a node with a table to edit cells; tap a cell to change its text in place.',
   '工具面板可增减行数与列数，也能拖动表格分界线改列宽、行高，画布即时刷新。': 'The tools panel adds or removes rows and columns, and dragging table dividers resizes columns and rows with instant refresh.',
   '「当前行 / 当前列」跟随最后点击的单元格；「统一」把整表刷成同一行高或列宽，「混合」时各行各列独立，只能逐项调整。': 'Current row / column follows the last tapped cell; Uniform applies one height or width to the whole table, while Mixed keeps rows and columns independent and requires per-item adjustment.',
@@ -188,6 +199,15 @@ export default {
   手势与画布: 'Gestures and canvas',
   '空白处拖动平移画布，双指捏合缩放；手势期间不会退出编辑。': 'Drag empty space to pan and pinch to zoom; gestures never interrupt editing.',
   '只读模式下节点不可拖动，避免误操作。': 'Nodes cannot be dragged in read-only mode to prevent accidental changes.',
+  只读模式: 'Read-only mode',
+  '只读时底部工具栏只渲染可用按钮：不可用的直接隐藏不占位，剩余按钮按屏宽均分，图标不变形。':
+    'In read-only mode the bottom toolbar renders only usable buttons; unavailable ones are hidden instead of taking space, and the rest share the width evenly without distorting icons.',
+  '选中节点后再点节点里的图片即可放大查看（未选中时这一下仍是选中/拖动节点）：滚轮或双指缩放、拖动平移、双击还原，Esc 或右上角关闭；只读与编辑态都能用，编辑时点图片不会打断输入。':
+    'With a node selected, tap its image to view it large (the first tap on an unselected node still selects or drags it). Zoom with the wheel or two fingers, drag to pan, double-tap to reset, close with Esc or the top-right button. Works read-only and while editing without interrupting typing.',
+  '底部「搜索」按关键词查标题与正文（不区分大小写），结果带层级路径，点一条即选中并居中该节点，无结果会提示。':
+    'Search finds titles and body text case-insensitively; results include the hierarchy path, and tapping one selects and centers that node. An empty result shows a hint.',
+  '图片最大显示宽度比原来提高 50%，导出沿用同一尺寸，始终按原始比例显示、不拉伸。':
+    'The maximum image display width is 50% larger, exports use the same size, and images always keep their original aspect ratio.',
   '键盘弹出时会自动避让，光标始终留在可视区。': 'The canvas makes room for the keyboard so the caret stays visible.',
   导入与导出: 'Import and export',
   '支持导入 Markdown、XMind 和 ZIP 压缩包；Markdown 往返会保留层级、表格与行内格式。': 'Import Markdown, XMind, and ZIP archives; Markdown round-trips keep hierarchy, tables, and inline formatting.',

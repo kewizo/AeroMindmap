@@ -128,6 +128,8 @@ export const state = reactive({
   readOnly: false,
   selectedId: null,
   editingId: null,
+  // 单据图片选中态：{ nodeId, index }，index 为该节点 images 里的下标，-1 表示未选中
+  imageFocus: { nodeId: null, index: -1 },
   history: [],
   future: [],
   savedAt: null,
@@ -270,7 +272,17 @@ export function getSelected() {
 export function select(id) {
   state.selectedId = id
   state.editingId = null
+  clearImageSelection()
 }
+
+// 退出编辑同样清掉单张图片的选中态（同步清理，避免多渲染一帧残留高亮）。
+watch(
+  () => state.editingId,
+  (value) => {
+    if (!value) clearImageSelection()
+  },
+  { flush: 'sync' }
+)
 
 function snapshot() {
   return JSON.stringify(state.doc)
@@ -982,7 +994,8 @@ export function removeNode(id = state.selectedId) {
 }
 
 function paragraphFallback(node) {
-  return isValidAlign(node?.style?.align) ? node.style.align : 'center'
+  // 默认左对齐：没有显式对齐标记的段落都以左对齐排版。
+  return isValidAlign(node?.style?.align) ? node.style.align : 'left'
 }
 
 /** 用段落文本/HTML 重建段落数组，按下标保留原有段落对齐。 */
@@ -1305,7 +1318,7 @@ export function updateNodeBranchStyle(patch, id = state.selectedId) {
 export function setParagraphAlign(index, align, id = state.selectedId) {
   const hit = findNode(id)
   if (!hit) return
-  const value = align === 'left' || align === 'right' ? align : 'center'
+  const value = align === 'center' || align === 'right' ? align : 'left'
   const fallback = paragraphFallback(hit.node)
   const list = normalizeParagraphs(hit.node.paragraphs, fallback)
   const target = Math.max(0, Math.min(list.length - 1, Math.round(Number(index) || 0)))
@@ -1326,7 +1339,7 @@ export function setNodeLineAlign(align, lineIndex, id = state.selectedId) {
 export function setNodeAlignAll(align, id = state.selectedId) {
   const hit = findNode(id)
   if (!hit) return
-  const value = align === 'left' || align === 'right' ? align : 'center'
+  const value = align === 'center' || align === 'right' ? align : 'left'
   const fallback = paragraphFallback(hit.node)
   const list = normalizeParagraphs(hit.node.paragraphs, fallback).map((item) => ({
     ...item,
@@ -1380,30 +1393,150 @@ export function toggleHighlight(range = null, id = state.selectedId) {
   return next.length > 0
 }
 
+/** 节点图片列表：优先 images，兼容只有 image 的旧文档。 */
+export function nodeImages(node) {
+  if (Array.isArray(node?.images) && node.images.length) return node.images
+  if (node?.image?.src) return [node.image]
+  return []
+}
+
+// node.image 始终指向首图，供旧导出/大纲/图片查看等单图入口使用。
+function syncImages(node) {
+  if (!Array.isArray(node.images)) node.images = []
+  node.image = node.images[0] || null
+}
+
+// 节点的层级决定图片最大显示宽度（与布局里的 imageMaxW 保持一致）。
+function imageCapFor(id) {
+  let depth = 0
+  let cursor = findNode(id)?.parent || null
+  while (cursor) {
+    depth += 1
+    cursor = findNode(cursor.id)?.parent || null
+  }
+  return depth === 0 ? 312 : 276
+}
+
+/**
+ * 插入时的自适应尺寸：按原图自然像素宽落库，不上拉；
+ * 只有超过当前层级上限的宽图才等比缩小，保证比例不失真。
+ */
+function fitImage(node, item) {
+  const naturalW = Math.max(1, Number(item.w) || 1)
+  const naturalH = Math.max(1, Number(item.h) || 1)
+  const cap = imageCapFor(node.id)
+  return {
+    src: String(item.src),
+    w: naturalW,
+    h: naturalH,
+    displayW: Math.max(24, Math.min(cap, Math.round(naturalW))),
+  }
+}
+
 export function setNodeImage(id, image) {
   const hit = findNode(id)
   if (!hit) return
   commit(() => {
-    hit.node.image = image && image.src ? { src: image.src, w: image.w, h: image.h } : null
+    const node = hit.node
+    node.images = image && image.src ? [fitImage(node, image)] : []
+    if (!(Number(node.imageSize) > 0) && node.images[0]) {
+      node.imageSize = node.images[0].displayW
+    }
+    syncImages(node)
+  }, id)
+  clearImageSelection()
+}
+
+/** 追加图片：多选插入时一次写入，节点已有的图片保持原样、排在前面。 */
+export function addNodeImages(id, list) {
+  const items = (Array.isArray(list) ? list : [list]).filter((item) => item && item.src)
+  if (!items.length) return
+  const hit = findNode(id)
+  if (!hit) return
+  commit(() => {
+    const node = hit.node
+    if (!Array.isArray(node.images)) node.images = node.image ? [node.image] : []
+    for (const item of items) node.images.push(fitImage(node, item))
+    // 首次插入时用首图的自适应宽度作为整组统一尺寸，之后由用户统一调整。
+    if (!(Number(node.imageSize) > 0) && node.images[0]) {
+      node.imageSize = node.images[0].displayW
+    }
+    syncImages(node)
   }, id)
 }
 
-export function updateNodeImageSize(id, width) {
+/** 多图统一尺寸：所有图片共用同一个值（垂直=宽度，水平=行高），整组等比缩放。 */
+export function setNodeImageSize(id = state.selectedId, size) {
   const hit = findNode(id)
-  if (!hit?.node?.image) return
+  if (!hit?.node) return
+  const list = nodeImages(hit.node)
+  if (!list.length) return
+  const value = Math.max(24, Math.min(312, Math.round(Number(size) || 0)))
+  if (!value) return
+  if (Number(hit.node.imageSize) === value) return
   commit(() => {
-    hit.node.image.displayW = Math.max(24, Math.min(208, Math.round(Number(width) || 0)))
+    hit.node.imageSize = value
+    syncImages(hit.node)
   }, id)
 }
 
-export function removeNodeImage(id = state.selectedId) {
+/** 多图排列方式：vertical 上下堆叠 / horizontal 左右并排，作为节点属性进撤销栈。 */
+export function setNodeImageLayout(id = state.selectedId, layout = 'vertical') {
   const hit = findNode(id)
-  if (!hit?.node?.image) return
+  if (!hit?.node) return
+  const value = layout === 'horizontal' ? 'horizontal' : 'vertical'
+  if (hit.node.imageLayout === value) return
+  const node = hit.node
+  const first = nodeImages(node)[0]
+  const ratio = first
+    ? Math.max(1, Number(first.w) || 1) / Math.max(1, Number(first.h) || 1)
+    : 1
+  // 统一值的语义随排列切换：垂直是宽度、水平是行高，按首图比例换算，视觉尺寸不跳。
+  const current = Number(node.imageSize) > 0
+    ? Number(node.imageSize)
+    : Number(first?.displayW) > 0
+      ? Number(first.displayW)
+      : Math.max(1, Number(first?.w) || 1)
+  const cap = imageCapFor(id)
+  const next = Math.max(24, Math.min(cap, Math.round(value === 'horizontal' ? current / ratio : current * ratio)))
   commit(() => {
-    hit.node.image = null
-    hit.node.rich = removeRichMedia(hit.node.rich || '', 'image')
+    node.imageLayout = value
+    if (nodeImages(node).length) node.imageSize = next
   }, id)
 }
+
+/** index < 0 时删除节点内全部图片；删到空时图片区消失，节点回到纯文字布局。 */
+export function removeNodeImage(id = state.selectedId, index = -1) {
+  const hit = findNode(id)
+  if (!hit?.node) return
+  const node = hit.node
+  const list = nodeImages(node)
+  if (!list.length) return
+  commit(() => {
+    node.images = index >= 0 ? list.filter((_, itemIndex) => itemIndex !== index) : []
+    syncImages(node)
+    if (!node.images.length) {
+      node.imageSize = 0
+      node.rich = removeRichMedia(node.rich || '', 'image')
+    }
+  }, id)
+  clearImageSelection()
+}
+
+/** 选中某张图片：位置选中态用于图片工具的作用范围。 */
+export function selectImage(nodeId, index) {
+  if (!nodeId || index < 0) {
+    clearImageSelection()
+    return
+  }
+  state.imageFocus = { nodeId, index }
+}
+
+export function clearImageSelection() {
+  if (state.imageFocus.nodeId === null && state.imageFocus.index === -1) return
+  state.imageFocus = { nodeId: null, index: -1 }
+}
+
 
 export function removeNodeTable(id = state.selectedId) {
   const hit = findNode(id)
@@ -1611,6 +1744,26 @@ export function toggleCollapse(id = state.selectedId) {
   if (!hit || !hit.node.children.length) return
   hit.node.collapsed = !hit.node.collapsed
   touch()
+}
+
+/**
+ * 展开某个节点的所有祖先：折叠分支里的节点不会进入布局，
+ * 搜索定位前必须先展开，否则拿不到坐标、也无法居中。
+ */
+export function revealNode(id) {
+  const hit = findNode(id)
+  if (!hit) return false
+  let changed = false
+  let cursor = hit.parent
+  while (cursor) {
+    if (cursor.collapsed) {
+      cursor.collapsed = false
+      changed = true
+    }
+    cursor = findNode(cursor.id)?.parent || null
+  }
+  if (changed) touch()
+  return changed
 }
 
 /* ------------------------------ 大纲结构 ------------------------------ */

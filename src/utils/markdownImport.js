@@ -116,7 +116,7 @@ function inlineToHtml(children) {
   return { html, text, images }
 }
 
-function makeNode(text, html, align = 'center') {
+function makeNode(text, html, align = 'left') {
   const node = createNode('')
   const safeHtml = html && html !== escapeHtml(text) ? html : ''
   applyParagraphsToNode(node, [{ text, align, html: safeHtml }], align)
@@ -183,7 +183,7 @@ function createBuilder(fallbackTitle) {
       // 文首先出现正文、之后才有 H1：把正文并入 H1，避免丢失。
       const previous = root
       node.paragraphs = [...previous.paragraphs, ...node.paragraphs]
-      applyParagraphsToNode(node, node.paragraphs, 'center')
+      applyParagraphsToNode(node, node.paragraphs, 'left')
       root = node
       virtualRoot = false
       headingStack.clear()
@@ -304,7 +304,7 @@ function createBuilder(fallbackTitle) {
           .map((item) => `<a href="${escapeHtml(item.src)}">${escapeHtml(item.alt || '图片')}</a>`)
           .join(' '),
       })
-      applyParagraphsToNode(node, node.paragraphs, 'center')
+      applyParagraphsToNode(node, node.paragraphs, 'left')
     }
   }
 
@@ -432,7 +432,7 @@ function createBuilder(fallbackTitle) {
   const finalize = () => {
     const visit = (node) => {
       if (!node) return
-      applyParagraphsToNode(node, node.paragraphs || [], 'center')
+      applyParagraphsToNode(node, node.paragraphs || [], 'left')
       for (const child of node.children || []) visit(child)
     }
     visit(root)
@@ -587,7 +587,15 @@ async function resolveImages(builder) {
         builder.countImageFallback()
         continue
       }
-      item.node.image = { src, w: size.w, h: size.h, displayW: size.w }
+      // 自适应尺寸：按原图自然宽，超上限（子节点 276）才等比缩小。
+      if (!Array.isArray(item.node.images)) item.node.images = []
+      item.node.images.push({
+        src,
+        w: size.w,
+        h: size.h,
+        displayW: Math.max(24, Math.min(276, Math.round(size.w))),
+      })
+      item.node.image = item.node.images[0]
     }
   }
   const workers = Array.from(

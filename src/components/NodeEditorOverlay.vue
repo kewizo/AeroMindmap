@@ -94,7 +94,8 @@ function escapeAttr(value) {
 }
 
 function normalizeAlign(value) {
-  return value === 'left' || value === 'right' ? value : 'center'
+  // 默认左对齐：没有显式设置过的段落一律靠左，与画布/导出保持一致。
+  return value === 'center' || value === 'right' ? value : 'left'
 }
 
 function normalizeVAlign(value) {
@@ -167,7 +168,10 @@ function buildContent(paragraphs, highlightRanges, nodeStyle = {}, table = null,
       const text = String(paragraph.text ?? '')
       const start = offset
       offset += text.length
-      const align = normalizeAlign(paragraph.align || nodeStyle.align)
+      // 只有显式设置过的段落对齐才生效，其余跟随节点默认（左对齐）。
+      const align = normalizeAlign(
+        paragraph?.alignExplicit === true && paragraph.align ? paragraph.align : nodeStyle.align
+      )
       let html = paragraph.html || escapeHtml(text)
       html = applyHighlightRanges(html, start, text.length, highlightRanges)
       html = applyBaseMarks(html, nodeStyle)
@@ -187,7 +191,8 @@ function buildTableHtml(table, scale) {
   for (let r = 0; r < table.rows; r += 1) {
     let cells = ''
     for (let c = 0; c < table.cols; c += 1) {
-      const align = normalizeAlign(table.aligns?.[r]?.[c])
+      // 表格单元格仍以居中为默认，不受节点文字默认左对齐影响。
+      const align = normalizeAlign(table.aligns?.[r]?.[c] || 'center')
       const valign = normalizeVAlign(table.valigns?.[r]?.[c])
       const rich = table.cellHtml?.[r]?.[c] || ''
       const text = String(table.cells?.[r]?.[c] ?? '')
@@ -293,7 +298,7 @@ function readTable(editor) {
     const rowVAligns = []
     row.forEach((cell) => {
       const content = readCellContent(cell)
-      const align = normalizeAlign(cell.firstChild?.attrs?.textAlign)
+      const align = normalizeAlign(cell.firstChild?.attrs?.textAlign || 'center')
       const valign = normalizeVAlign(cell.attrs?.valign)
       const repeat = Math.max(1, Number(cell.attrs?.colspan) || 1)
       for (let index = 0; index < repeat; index += 1) {
@@ -402,7 +407,7 @@ function readPayload(editor) {
       })
     }
   })
-  if (!blocks.length) blocks.push({ text: '', html: '', align: 'center', highlights: [] })
+  if (!blocks.length) blocks.push({ text: '', html: '', align: 'left', highlights: [] })
 
   const ranges = []
   let globalOffset = 0
@@ -1107,7 +1112,7 @@ const instance = useEditor({
     FontSize,
     Color,
     Highlight.configure({ multicolor: false }),
-    TextAlign.configure({ types: ['paragraph'], defaultAlignment: 'center' }),
+    TextAlign.configure({ types: ['paragraph'], defaultAlignment: 'left' }),
     Table.configure({ resizable: true, cellMinWidth: 36, lastColumnResizable: true }),
     NodeTableRow,
     TableHeader,

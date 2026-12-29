@@ -81,6 +81,16 @@ function textX(node, line) {
         :stroke="nodeStroke(node)"
         :stroke-width="node.depth === 0 ? 2 : node.depth === 1 ? 1.5 : 1.2"
       />
+      <image
+        v-for="(image, imageIndex) in node.images"
+        :key="`img-${imageIndex}`"
+        :href="image.src"
+        :x="image.x"
+        :y="image.y"
+        :width="image.w"
+        :height="image.h"
+        preserveAspectRatio="xMidYMid meet"
+      />
       <template v-for="(block, blockIndex) in node.textBlocks" :key="`tb-${blockIndex}`">
         <text
           v-for="(line, lineIndex) in block.lines"

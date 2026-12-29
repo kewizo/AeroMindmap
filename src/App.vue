@@ -211,7 +211,11 @@ onBeforeUnmount(() => {
       <TopBar @back="goHome" @open-settings="showSettings = true" />
       <MindCanvas v-if="state.editorMode === 'map'" ref="canvasRef" />
       <OutlineView v-else />
-      <BottomToolbar v-if="state.editorMode === 'map'" @fit="canvasRef && canvasRef.fitView()" />
+      <BottomToolbar
+        v-if="state.editorMode === 'map'"
+        @fit="canvasRef && canvasRef.fitView()"
+        @focus-node="(id) => canvasRef && canvasRef.focusNodeById(id)"
+      />
     </template>
 
     <SettingsSheet

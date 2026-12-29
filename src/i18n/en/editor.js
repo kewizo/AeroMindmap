@@ -67,6 +67,32 @@ export default {
   默认背景: 'Default background',
   '节点背景 {color}': 'Node background {color}',
 
+  // ColorPalette
+  打开调色板: 'Open palette',  文字颜色调色板: 'Text color palette',
+  节点背景调色板: 'Node background palette',
+  搜索色值: 'Search color',
+  '搜索色值，如 #2563EB、2563 或 rgb(37,99,235)':
+    'Search a color, e.g. #2563EB, 2563 or rgb(37,99,235)',
+  没有匹配的颜色: 'No matching color',
+  最近使用: 'Recently used',
+  暂无最近使用: 'No recent colors',
+  '颜色 {color}': 'Color {color}',
+  无底色: 'No fill',
+  未选择: 'Not selected',
+
+  // 只读搜索与图片查看
+  搜索节点: 'Search nodes',
+  搜索关键词: 'Search keyword',
+  查询: 'Search',
+  '输入关键词，匹配标题与正文': 'Enter a keyword to match titles and body text',
+  没有找到包含该内容的节点: 'No node contains that text',
+  '（空节点）': '(empty node)',
+  '输入关键词后点「查询」，点结果即选中并居中该节点':
+    'Type a keyword and tap Search, then tap a result to select and center that node',
+  查看图片: 'View image',
+  放大: 'Zoom in',
+  缩小: 'Zoom out',
+
   // OutlineView
   新增次级目录: 'Add sub-item',
   行内换行: 'Soft line break',

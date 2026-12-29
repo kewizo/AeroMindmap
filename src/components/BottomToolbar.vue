@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import NodeAdjustSheet from './NodeAdjustSheet.vue'
+import NodeSearchPanel from './NodeSearchPanel.vue'
 import { t } from '../i18n'
 import { clickStep, pressStep } from '../utils/stepPress'
 import { editorActions, editorState } from '../editor/bridge'
@@ -11,7 +12,7 @@ import {
   findNode,
   editorSelection,
   insertTable,
-  setNodeImage,
+  addNodeImages,
   setNodeLink,
   state,
   toggleCollapse,
@@ -19,7 +20,7 @@ import {
   updateNodeStyle,
 } from '../store/mindmap'
 
-defineEmits(['fit'])
+const emit = defineEmits(['fit', 'focus-node'])
 
 const moreOpen = ref(false)
 const morePanel = ref(null)
@@ -28,6 +29,7 @@ const fileInput = ref(null)
 const linkEditing = ref(false)
 const linkDraft = ref('')
 const adjustOpen = ref(false)
+const searchOpen = ref(false)
 const tablePickerOpen = ref(false)
 const tableRows = ref(3)
 const tableCols = ref(3)
@@ -92,6 +94,10 @@ function pressLineBreak(event) {
 function releaseLineBreak() {
   breakPressed.value = false
 }
+
+// “工具”（四宫格）按钮不代表任何持续状态：只在按下瞬间高亮，松手立即恢复，
+// 打开工具面板期间也不保持高亮。
+const toolPressed = ref(false)
 
 // 打开工具面板不结束编辑：面板调整实时写回节点，关闭后光标与选区仍在原处。
 function openAdjust() {
@@ -259,6 +265,17 @@ function toggleMore() {
   if (!moreOpen.value) linkEditing.value = false
 }
 
+// 只读模式的搜索：列出所有命中节点，点一条就关闭面板、选中并居中该节点。
+function openSearch() {
+  closeMore()
+  searchOpen.value = true
+}
+
+function onSearchSelect(id) {
+  searchOpen.value = false
+  emit('focus-node', id)
+}
+
 function onDocPointerDown(event) {
   if (!moreOpen.value) return
   if (morePanel.value?.contains(event.target)) return
@@ -278,6 +295,7 @@ watch(
     if (!readOnly) return
     closeMore()
     tablePickerOpen.value = false
+    searchOpen.value = false
     closeAdjust()
   }
 )
@@ -291,25 +309,31 @@ onBeforeUnmount(() => {
   if (viewportRaf) cancelAnimationFrame(viewportRaf)
 })
 
-function onImageChange(event) {
-  const file = event.target.files?.[0]
-  event.target.value = ''
-  if (!file || !selected.value) return
-  const targetId = state.selectedId
-  const reader = new FileReader()
-  reader.onload = () => {
-    const image = new Image()
-    image.onload = () => {
-      setNodeImage(targetId, {
-        src: reader.result,
-        w: image.naturalWidth,
-        h: image.naturalHeight,
-      })
-      closeMore()
+function readImageFile(file) {
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const image = new Image()
+      image.onload = () =>
+        resolve({ src: String(reader.result), w: image.naturalWidth, h: image.naturalHeight })
+      image.onerror = () => resolve(null)
+      image.src = String(reader.result)
     }
-    image.src = String(reader.result)
-  }
-  reader.readAsDataURL(file)
+    reader.onerror = () => resolve(null)
+    reader.readAsDataURL(file)
+  })
+}
+
+// 多选插入：一次选多张按选择顺序追加到当前节点，已有图片保持不动。
+async function onImageChange(event) {
+  const files = Array.from(event.target.files || [])
+  event.target.value = ''
+  if (!files.length || !selected.value) return
+  const targetId = state.selectedId
+  const list = (await Promise.all(files.map(readImageFile))).filter(Boolean)
+  if (!list.length) return
+  addNodeImages(targetId, list)
+  closeMore()
 }
 
 function insertLink() {
@@ -391,20 +415,21 @@ function removeLink() {
           <button class="ghost-btn primary" @click="applyLink">{{ t('确定') }}</button>
         </div>
       </template>
-      <input ref="fileInput" type="file" accept="image/*" hidden @change="onImageChange" />
+      <input ref="fileInput" type="file" accept="image/*" multiple hidden @change="onImageChange" />
     </div>
 
     <div
       class="bottom-toolbar"
+      :class="{ 'is-readonly': state.readOnly }"
       role="toolbar"
       :aria-label="t('节点操作')"
       @pointerdown="editorActions.keepEditing?.()"
     >
       <button
+        v-if="!state.readOnly"
         class="tool-btn"
         :title="t('新增分支')"
         :aria-label="t('新增分支')"
-        :disabled="state.readOnly"
         @mousedown.prevent
         @click="addChild()"
       >
@@ -417,10 +442,11 @@ function removeLink() {
       </button>
 
       <button
+        v-if="!state.readOnly"
         class="tool-btn"
         :title="t('新增同类节点')"
         :aria-label="t('新增同类节点')"
-        :disabled="state.readOnly || !canSibling"
+        :disabled="!canSibling"
         @mousedown.prevent
         @click="addSibling()"
       >
@@ -432,11 +458,12 @@ function removeLink() {
       </button>
 
       <button
+        v-if="!state.readOnly"
         class="tool-btn"
         :class="{ active: breakPressed }"
         :title="t('节点内换行')"
         :aria-label="t('节点内换行')"
-        :disabled="state.readOnly || !selected"
+        :disabled="!selected"
         @pointerdown.prevent="pressLineBreak"
         @pointerup="releaseLineBreak"
         @pointercancel="releaseLineBreak"
@@ -449,12 +476,13 @@ function removeLink() {
       </button>
 
       <button
+        v-if="!state.readOnly"
         class="tool-btn highlight-btn"
         :class="{ active: highlighted }"
         :title="highlighted ? t('取消荧光标记') : t('荧光标记')"
         :aria-label="highlighted ? t('取消荧光标记') : t('荧光标记')"
         :aria-pressed="highlighted"
-        :disabled="state.readOnly || !selected"
+        :disabled="!selected"
         @pointerdown.prevent="captureLiveSelection"
         @click="toggleHighlight"
       >
@@ -466,11 +494,16 @@ function removeLink() {
       </button>
 
       <button
+        v-if="!state.readOnly"
         class="tool-btn tool-char-btn"
-        :class="{ active: canAdjust }"
+        :class="{ active: toolPressed }"
         :title="t('工具')"
         :aria-label="t('工具')"
-        :disabled="state.readOnly || !canAdjust"
+        :disabled="!canAdjust"
+        @pointerdown="toolPressed = true"
+        @pointerup="toolPressed = false"
+        @pointercancel="toolPressed = false"
+        @pointerleave="toolPressed = false"
         @click="openAdjust"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -496,10 +529,24 @@ function removeLink() {
       </button>
 
       <button
+        v-if="state.readOnly"
+        class="tool-btn"
+        :title="t('搜索节点')"
+        :aria-label="t('搜索节点')"
+        :aria-expanded="searchOpen"
+        @click="openSearch"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="6.5" />
+          <path d="M16 16l4 4" />
+        </svg>
+      </button>
+
+      <button
         class="tool-btn"
         :title="t('居中显示')"
         :aria-label="t('居中显示')"
-        @click="$emit('fit')"
+        @click="emit('fit')"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M8 3.5H5.5a2 2 0 0 0-2 2V8M16 3.5h2.5a2 2 0 0 1 2 2V8M8 20.5H5.5a2 2 0 0 1-2-2V16M16 20.5h2.5a2 2 0 0 0 2-2V16" />
@@ -508,12 +555,12 @@ function removeLink() {
       </button>
 
       <button
+        v-if="!state.readOnly"
         ref="moreBtn"
         class="tool-btn more-btn"
         :class="{ active: moreOpen }"
         :title="t('更多')"
         :aria-label="t('更多')"
-        :disabled="state.readOnly"
         @click="toggleMore"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
@@ -559,6 +606,10 @@ function removeLink() {
           </footer>
         </section>
       </div>
+    </Teleport>
+
+    <Teleport to=".app">
+      <NodeSearchPanel v-if="searchOpen" @close="searchOpen = false" @select="onSearchSelect" />
     </Teleport>
 
     <Teleport to=".app">

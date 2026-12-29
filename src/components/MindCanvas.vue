@@ -9,6 +9,7 @@ import {
 } from '../model/layout'
 import { htmlHasFormatting, richToPlain } from '../model/rich'
 import FormatBar from './FormatBar.vue'
+import ImageViewer from './ImageViewer.vue'
 import NodeEditorOverlay from './NodeEditorOverlay.vue'
 import { editorActions, editorState } from '../editor/bridge'
 import { t } from '../i18n'
@@ -39,7 +40,9 @@ import {
   removeNodeImage,
   removeNodeTable,
   removeRelation,
+  revealNode,
   select,
+  selectImage,
   setNodeParagraphs,
   setNodeParagraphsLive,
   setNodeAlignAll,
@@ -139,6 +142,8 @@ const dragState = ref(null)
 const mapHidden = reactive(new Set())
 
 const menu = reactive({ visible: false, x: 0, y: 0, nodeId: null })
+// 只读模式下双击节点里的图片：打开大图浮层，不进入编辑。
+const imageViewerSrc = ref('')
 
 const theme = computed(() => THEMES.find((item) => item.name === settings.theme) || THEMES[0])
 const docSettings = computed(() => state.doc?.settings || {})
@@ -173,7 +178,14 @@ const formatBarAlign = computed(() => {
   if (state.editingId && editorState.active) return editorState.align || ''
   if (state.editingId && editingNode.value) {
     const paragraph = editingNode.value.paragraphs?.[activeEditorLine.value]
-    return normalizeAlign(paragraph?.align, editingNode.value.align)
+    // 只有显式设置过的段落对齐才高亮，否则跟随节点默认（左对齐）。
+    const explicit =
+      paragraph?.alignExplicit === true &&
+      (paragraph.align === 'left' || paragraph.align === 'center' || paragraph.align === 'right')
+    return normalizeAlign(
+      explicit ? paragraph.align : editingNode.value.align,
+      editingNode.value.align
+    )
   }
   return selectedNode.value?.align || ''
 })
@@ -534,9 +546,9 @@ function escapeAttr(value) {
   return escapeHtml(String(value ?? '')).replace(/"/g, '&quot;')
 }
 
-function normalizeAlign(value, fallback = 'center') {
+function normalizeAlign(value, fallback = 'left') {
   if (value === 'left' || value === 'right' || value === 'center') return value
-  return fallback === 'left' || fallback === 'right' ? fallback : 'center'
+  return fallback === 'left' || fallback === 'right' ? fallback : 'left'
 }
 
 // 把一个块内的换行拆成多段，用于提交时同步段落模型。
@@ -1119,12 +1131,13 @@ function cardStyle(node) {
 }
 
 // 图片与表格沿用布局阶段算好的几何（与导出一致），直接按节点中心坐标绝对定位。
-function cardImageStyle(node) {
+function cardImageStyle(node, image) {
+  const rect = image || node.image
   return {
-    left: `calc(50% + ${node.image.x}px)`,
-    top: `calc(50% + ${node.image.y}px)`,
-    width: `${node.image.w}px`,
-    height: `${node.image.h}px`,
+    left: `calc(50% + ${rect.x}px)`,
+    top: `calc(50% + ${rect.y}px)`,
+    width: `${rect.w}px`,
+    height: `${rect.h}px`,
   }
 }
 
@@ -1372,6 +1385,25 @@ function focusNode(node) {
   return new Promise((resolve) => animateViewTo(target, 260, resolve))
 }
 
+// 外部（只读搜索面板）按 id 定位节点：先展开折叠的祖先、清掉画布自身的隐藏，
+// 再选中（描边随之更新），下一帧拿到布局坐标后动画居中。
+function focusNodeById(id) {
+  if (!id) return
+  const hit = findNode(id)
+  if (!hit) return
+  revealNode(id)
+  let cursor = hit.parent
+  while (cursor) {
+    mapHidden.delete(cursor.id)
+    cursor = findNode(cursor.id)?.parent || null
+  }
+  select(id)
+  nextTick(() => {
+    const record = layout.value.byId.get(id)
+    if (record) focusNode(record)
+  })
+}
+
 function clearTapCenter() {
   if (tapCenterTimer) {
     clearTimeout(tapCenterTimer)
@@ -1405,6 +1437,33 @@ function handleNodeTap(node) {
 function onNodeDoubleClick(node) {
   suppressBackgroundDblClickUntil = performance.now() + 600
   startRename(node)
+}
+
+// 图片交互：节点已选中时点图片＝选中这张图；再点一次已选中的图才放大查看。
+let imageTap = null
+
+function onNodeImagePointerDown(event, node, index = 0) {
+  imageTap = null
+  if (!node?.images?.[index]?.src || state.selectedId !== node.id) return
+  imageTap = { id: node.id, index, x: event.clientX, y: event.clientY }
+}
+
+function onNodeImagePointerUp(event, node, index = 0) {
+  const tap = imageTap
+  imageTap = null
+  if (!tap || !node || tap.id !== node.id || tap.index !== index) return
+  if (state.selectedId !== node.id) return
+  if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) >= 10) return
+  const image = node.images?.[index]
+  if (!image?.src) return
+  event.preventDefault()
+  event.stopPropagation()
+  const focused = state.imageFocus.nodeId === node.id && state.imageFocus.index === index
+  if (focused) {
+    imageViewerSrc.value = image.src
+    return
+  }
+  selectImage(node.id, index)
 }
 
 function cancelLongPress() {
@@ -2379,7 +2438,7 @@ function collectEditorParagraphs() {
       })
     })
   })
-  if (!result.length) result.push({ text: '', align: 'center', html: '' })
+  if (!result.length) result.push({ text: '', align: 'left', html: '' })
   return result
 }
 
@@ -3138,7 +3197,7 @@ function handleResizeFit() {
   }, 120)
 }
 
-defineExpose({ fitView, zoomIn, zoomOut, handleBack })
+defineExpose({ fitView, zoomIn, zoomOut, handleBack, focusNodeById })
 </script>
 
 <template>
@@ -3297,14 +3356,18 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           />
 
           <image
-            v-if="node.image && !domCard(node)"
-            :href="node.image.src"
-            :x="node.image.x"
-            :y="node.image.y"
-            :width="node.image.w"
-            :height="node.image.h"
+            v-for="(image, imageIndex) in node.images"
+            v-show="!domCard(node)"
+            :key="`${node.id}-svg-img-${imageIndex}`"
+            :href="image.src"
+            :x="image.x"
+            :y="image.y"
+            :width="image.w"
+            :height="image.h"
             preserveAspectRatio="xMidYMid meet"
-            @pointerdown="keepEditingForMedia"
+            @pointerdown="keepEditingForMedia(); onNodeImagePointerDown($event, node, imageIndex)"
+            @pointerup="onNodeImagePointerUp($event, node, imageIndex)"
+            @pointercancel="imageTap = null"
           />
 
           <template v-if="!domCard(node)" v-for="(block, blockIndex) in node.textBlocks" :key="`tb-${blockIndex}`">
@@ -3578,12 +3641,21 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
           </div>
 
           <img
-            v-if="node.image"
+            v-for="(image, imageIndex) in node.images"
+            :key="`${node.id}-img-${imageIndex}`"
             class="node-card-image"
-            :src="node.image.src"
+            :class="{
+              'is-clickable': node.id === state.selectedId,
+              'is-selected-image':
+                state.imageFocus.nodeId === node.id && state.imageFocus.index === imageIndex,
+            }"
+            :src="image.src"
             alt=""
             draggable="false"
-            :style="cardImageStyle(node)"
+            :style="cardImageStyle(node, image)"
+            @pointerdown.prevent="keepEditingForMedia(); onNodeImagePointerDown($event, node, imageIndex)"
+            @pointerup="onNodeImagePointerUp($event, node, imageIndex)"
+            @pointercancel="imageTap = null"
           />
 
           <div
@@ -3730,6 +3802,8 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack })
       :format="state.editingId ? editorState : null"
       @apply="applyFormat"
     />
+
+    <ImageViewer v-if="imageViewerSrc" :src="imageViewerSrc" @close="imageViewerSrc = ''" />
 
     <div v-if="relationFrom" class="relation-hint">
       <span>{{ t('选择目标节点以创建关联线') }}</span>

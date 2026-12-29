@@ -163,9 +163,11 @@ export function buildMarkdown(doc = state.doc) {
       out.push(quote ? `${indent}> ${content}` : `${indent}${content}`)
     }
     flushCode()
-    if (node.image?.src) {
+    // 多图按原顺序逐行导出，保证往返后数量与顺序不变。
+    for (const image of node.images || (node.image ? [node.image] : [])) {
+      if (!image?.src) continue
       if (out.length) out.push('')
-      out.push(`${indent}![图片](${node.image.src})`)
+      out.push(`${indent}![图片](${image.src})`)
     }
     if (node.table) {
       if (out.length) out.push('')
@@ -363,20 +365,21 @@ export function buildSvgMarkup(doc = state.doc) {
       )}" width="${node.w.toFixed(1)}" height="${node.h.toFixed(1)}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="${strokeWidth}"/>`
     )
 
-    if (node.image) {
+    for (const image of node.images || (node.image ? [node.image] : [])) {
+      if (!image?.src) continue
       parts.push(
-        `<image href="${escapeXml(node.image.src)}" x="${node.image.x.toFixed(1)}" y="${node.image.y.toFixed(
+        `<image href="${escapeXml(image.src)}" x="${image.x.toFixed(1)}" y="${image.y.toFixed(
           1
-        )}" width="${node.image.w.toFixed(1)}" height="${node.image.h.toFixed(
+        )}" width="${image.w.toFixed(1)}" height="${image.h.toFixed(
           1
         )}" preserveAspectRatio="xMidYMid meet"/>`
       )
       images.push({
-        src: node.image.src,
-        x: node.x + node.image.x + offsetX,
-        y: node.y + node.image.y + offsetY,
-        w: node.image.w,
-        h: node.image.h,
+        src: image.src,
+        x: node.x + image.x + offsetX,
+        y: node.y + image.y + offsetY,
+        w: image.w,
+        h: image.h,
       })
     }
 

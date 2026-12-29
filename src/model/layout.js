@@ -216,6 +216,72 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
 
+/**
+ * 多图统一尺寸：垂直排列时所有图片同宽、高度各自按比例；
+ * 水平排列时所有图片同高（行高一致）、宽度按各自比例。
+ * 统一值存在 node.imageSize 上（垂直为宽度、水平为高度），
+ * 画布、缩略图、大纲与 PNG/PDF/SVG 导出都从这里取几何，保证完全一致。
+ * 返回 items 的坐标以分组左上角为原点。
+ */
+export function resolveImageGroup(node, options = {}) {
+  const cap = Math.max(24, Number(options.cap) || 276)
+  const maxHeight = Number(options.maxHeight) || Infinity
+  const list = (
+    Array.isArray(node?.images) && node.images.length
+      ? node.images
+      : node?.image && node.image.src
+        ? [node.image]
+        : []
+  )
+    .filter((item) => item && item.src)
+    .map((item) => {
+      const naturalW = Math.max(1, Number(item.w) || 1)
+      const naturalH = Math.max(1, Number(item.h) || 1)
+      return { src: item.src, ratio: naturalW / naturalH, naturalW }
+    })
+  const horizontal = node?.imageLayout === 'horizontal' && list.length > 1
+  if (!list.length) {
+    return { layout: horizontal ? 'horizontal' : 'vertical', width: 0, height: 0, items: [], gap: 8 }
+  }
+
+  const first = node.images?.[0] || node.image || {}
+  const storedFirst = Number(first.displayW)
+  const base = Number(node.imageSize) > 0
+    ? Number(node.imageSize)
+    : storedFirst > 0
+      ? storedFirst
+      : list[0].naturalW
+  const gap = 8
+
+  if (!horizontal) {
+    // 垂直：所有图片共用同一宽度；气泡模式再把宽度收进高度上限，仍保持同宽。
+    const minRatio = Math.min(...list.map((item) => item.ratio))
+    let width = Math.min(Math.max(24, base), cap)
+    if (Number.isFinite(maxHeight)) width = Math.min(width, maxHeight * minRatio)
+    width = Math.max(4, width)
+    const items = list.map((item) => ({ src: item.src, w: width, h: width / item.ratio }))
+    return { layout: 'vertical', width, height: 0, items, gap }
+  }
+
+  // 水平：行高统一，宽度 = 行高 × 各自宽高比；总宽超上限时先把间距压到 2，
+  // 再按可用宽度收行高，保证不溢出、也不出现某张图单独变小。
+  const ratioSum = list.reduce((sum, item) => sum + item.ratio, 0)
+  let useGap = gap
+  if (base * ratioSum + gap * (list.length - 1) > cap) useGap = 2
+  const available = Math.max(1, cap - useGap * (list.length - 1))
+  let height = Math.min(base, available / ratioSum)
+  if (Number.isFinite(maxHeight)) height = Math.min(height, maxHeight)
+  height = Math.max(1, height)
+  let cursor = 0
+  const items = list.map((item) => {
+    const width = height * item.ratio
+    const placed = { src: item.src, w: width, h: height, x: cursor, y: 0 }
+    cursor += width + useGap
+    return placed
+  })
+  return { layout: 'horizontal', width: cursor - useGap, height, items, gap: useGap }
+}
+
 function resolveBase(node, depth) {
   const style = node.style || {}
   const fontSize = clamp(Number(style.fontSize) || (depth === 0 ? ROOT_FONT : FONT), 10, 36)
@@ -224,7 +290,9 @@ function resolveBase(node, depth) {
     bold: typeof style.bold === 'boolean' ? style.bold : depth <= 1,
     italic: !!style.italic,
     underline: !!style.underline,
-    align: ['left', 'center', 'right'].includes(style.align) ? style.align : 'center',
+    // 节点文字默认水平左对齐：同级节点首字才会自然落在同一条竖线上。
+    // 显式设置过的对齐写在段落上（alignExplicit），不走这里。
+    align: ['left', 'center', 'right'].includes(style.align) ? style.align : 'left',
     color: style.color || '',
     bg: style.bg || '',
     letterSpacing: clamp(Number(style.letterSpacing) || 0, -2, 8),
@@ -1528,23 +1596,9 @@ export function computeLayout(root, options = {}) {
     const isRoot = depth === 0
     let lineHeight = Math.round(base.fontSize * base.lineSpacing)
     const compactMedia = mode === 'bubble'
-
-    const resolveImage = () => {
-      if (!node.image || !node.image.src) return null
-      const naturalW = Math.max(1, Number(node.image.w) || 1)
-      const naturalH = Math.max(1, Number(node.image.h) || 1)
-      const imageMaxW = compactMedia ? (isRoot ? 156 : 132) : isRoot ? 208 : 184
-      const imageMaxH = compactMedia ? (isRoot ? 150 : 124) : Infinity
-      const requestedW = Number(node.image.displayW) || naturalW
-      let width = clamp(requestedW, 24, imageMaxW)
-      let height = (width * naturalH) / naturalW
-      if (height > imageMaxH) {
-        height = imageMaxH
-        width = Math.max(24, (height * naturalW) / naturalH)
-      }
-      return { src: node.image.src, w: width, h: height }
-    }
-
+    // 多图统一尺寸：垂直同宽、水平同高，几何全部由 resolveImageGroup 统一给出。
+    const imageMaxW = compactMedia ? (isRoot ? 234 : 198) : isRoot ? 312 : 276
+    const imageMaxH = compactMedia ? (isRoot ? 150 : 124) : Infinity
     const resolveTable = () => {
       if (!(node.table && node.table.rows > 0 && node.table.cols > 0)) return null
       let colWidths = Array.from({ length: node.table.cols }, (_, index) =>
@@ -1657,13 +1711,30 @@ export function computeLayout(root, options = {}) {
     )
     const ranges = normalizeHighlightRanges(base.highlightRanges, totalTextLength)
 
+    const imageGroup = resolveImageGroup(node, { cap: imageMaxW, maxHeight: imageMaxH })
+    const images = imageGroup.items
+    // 水平排列时多图合并成一个 media 块参与纵向排版，块内再横向排布各图。
+    const imageRow =
+      imageGroup.layout === 'horizontal' && imageGroup.items.length > 1
+        ? { width: imageGroup.width, height: imageGroup.height, items: imageGroup.items }
+        : null
+    const pushImageBlocks = () => {
+      if (!images.length) return
+      if (imageRow) {
+        sourceBlocks.push({ type: 'media', media: 'image-row' })
+        return
+      }
+      for (let index = 0; index < images.length; index += 1) {
+        sourceBlocks.push({ type: 'media', media: 'image', index })
+      }
+    }
     const sourceBlocks = []
     if (compactMedia) {
       sourceBlocks.push({ type: 'text' })
-      if (node.image) sourceBlocks.push({ type: 'media', media: 'image' })
+      pushImageBlocks()
       if (node.table) sourceBlocks.push({ type: 'media', media: 'table' })
     } else {
-      if (node.image) sourceBlocks.push({ type: 'media', media: 'image' })
+      pushImageBlocks()
       sourceBlocks.push({ type: 'text' })
       if (node.table) sourceBlocks.push({ type: 'media', media: 'table' })
     }
@@ -1671,7 +1742,12 @@ export function computeLayout(root, options = {}) {
     const drafts = []
     for (const source of sourceBlocks) {
       if (source.type === 'media') {
-        const data = source.media === 'image' ? resolveImage() : resolveTable()
+        const data =
+          source.media === 'image'
+            ? images[source.index]
+            : source.media === 'image-row'
+              ? imageRow
+              : resolveTable()
         if (!data) continue
         drafts.push({ type: 'media', kind: source.media, data })
       } else {
@@ -1707,15 +1783,17 @@ export function computeLayout(root, options = {}) {
           ranges,
           charCursor
         )
-        const align =
-          paragraph.align === 'left' || paragraph.align === 'right'
-            ? paragraph.align
-            : paragraph.align === 'center'
-              ? 'center'
-              : base.align
+        // 段落只有被用户显式设置过对齐才生效，否则回到节点默认（右对齐为左侧分支的镜像）。
+        // 这样迁移过来的老文档里被自动写成 center 的段落也会回到默认对齐。
+        const explicitAlign =
+          paragraph.alignExplicit === true &&
+          (paragraph.align === 'left' || paragraph.align === 'center' || paragraph.align === 'right')
+        const align = explicitAlign ? paragraph.align : base.align
         // 每段独立对齐，居中/右对齐按该段自身宽度重新计算。
         paragraphLines.forEach((line) => {
           line.align = align
+          // 记录对齐来源：左侧分支要把默认对齐镜像成右对齐，显式设置的段落保持原样。
+          line.alignExplicit = explicitAlign
         })
         lines.push(...paragraphLines)
         charCursor += text.length + 1
@@ -1760,7 +1838,7 @@ export function computeLayout(root, options = {}) {
       Math.ceil(contentHeight + PAD_Y * 2 + 2)
     )
 
-    let imageRect = null
+    const imageRects = []
     let tableRect = null
     const hasMedia = content.some((block) => block.type === 'media')
     if (hasMedia) {
@@ -1772,10 +1850,33 @@ export function computeLayout(root, options = {}) {
           block.textOffsetY = cursor + blockHeight / 2
           cursor += blockHeight + blockGap
         } else if (block.kind === 'image') {
-          const rect = { ...block.data, x: -block.data.w / 2, y: cursor }
+          const rect = {
+            ...block.data,
+            x: -block.data.w / 2,
+            y: cursor,
+            index: imageRects.length,
+          }
           block.rect = rect
-          if (!imageRect) imageRect = rect
+          imageRects.push(rect)
           cursor += block.data.h + blockGap
+        } else if (block.kind === 'image-row') {
+          // 水平排列：行内每张图各自落在自己的矩形里，页面按原始图片顺序编号，
+          // 单独选中某张时仍对应 node.images 的下标。
+          const left = -block.data.width / 2
+          block.rects = []
+          for (const item of block.data.items) {
+            const rect = {
+              src: item.src,
+              w: item.w,
+              h: item.h,
+              x: left + item.x,
+              y: cursor + item.y,
+              index: imageRects.length,
+            }
+            block.rects.push(rect)
+            imageRects.push(rect)
+          }
+          cursor += block.data.height + blockGap
         } else {
           const rect = { ...block.data, x: -block.data.width / 2, y: cursor }
           block.rect = rect
@@ -1807,7 +1908,12 @@ export function computeLayout(root, options = {}) {
     }
     const mediaBlocks = []
     for (const block of content) {
-      if (block.type === 'media') mediaBlocks.push({ kind: block.kind, ...block.rect })
+      if (block.type !== 'media') continue
+      if (block.kind === 'image-row') {
+        for (const rect of block.rects || []) mediaBlocks.push({ kind: 'image', ...rect })
+        continue
+      }
+      mediaBlocks.push({ kind: block.kind, ...block.rect })
     }
 
     const firstText = textBlocks[0] || { lines: [], highlights: [], textOffsetY: 0 }
@@ -1820,7 +1926,8 @@ export function computeLayout(root, options = {}) {
       mediaBlocks,
       lineHeight,
       base,
-      image: imageRect,
+      images: imageRects,
+      image: imageRects[0] || null,
       table: tableRect,
       textOffsetY: firstText.textOffsetY,
     }
@@ -1866,6 +1973,7 @@ export function computeLayout(root, options = {}) {
       vAlign: size.base.vAlign,
       highlights: size.highlights,
       textOffsetY: size.textOffsetY,
+      images: size.images || [],
       image: size.image,
       table: size.table,
       link: node.link || '',
@@ -1887,6 +1995,16 @@ export function computeLayout(root, options = {}) {
     const lines = Math.max(parentSize.lines.length, childSize.lines.length)
     const base = clamp(42 + (parentSize.height + childSize.height) * 0.08 + (lines - 1) * 4, 42, 80)
     return Math.max(16, base + hGap)
+  }
+
+  // 同一父节点下的所有子节点共用一个分支间距：卡片左边缘才能对齐，
+  // 配合文字默认左对齐，同级节点的首字才真正落在同一条竖线上。
+  function groupBranchGap(parentSize, children, depth) {
+    let gap = 0
+    for (const child of children) {
+      gap = Math.max(gap, branchGap(parentSize, sizeOf(child, depth)))
+    }
+    return gap
   }
 
   function subtreeHeight(node, depth) {
@@ -1915,12 +2033,13 @@ export function computeLayout(root, options = {}) {
 
     let total = 0
     for (const child of node.children) total += subtreeHeight(child, depth + 1)
+    const groupGap = groupBranchGap(size, node.children, depth + 1)
     let cursor = y - total / 2
     for (const child of node.children) {
       const childHeight = subtreeHeight(child, depth + 1)
       const childSize = sizeOf(child, depth + 1)
       const cy = cursor + childHeight / 2
-      const nx = x + side * (size.width / 2 + branchGap(size, childSize) + childSize.width / 2)
+      const nx = x + side * (size.width / 2 + groupGap + childSize.width / 2)
       placeSubtree(child, nx, cy, side, depth + 1, branch, node.id)
       cursor += childHeight
     }
@@ -2124,11 +2243,16 @@ export function computeLayout(root, options = {}) {
       const layoutGroup = (group, side) => {
         if (!group.length) return
         const total = group.reduce((sum, entry) => sum + entry.height, 0)
+        const groupGap = groupBranchGap(
+          rootSize,
+          group.map((entry) => entry.child),
+          1
+        )
         let cursor = -total / 2
         for (const entry of group) {
           const childSize = sizeOf(entry.child, 1)
           const cy = cursor + entry.height / 2
-          const nx = side * (rootSize.width / 2 + branchGap(rootSize, childSize) + childSize.width / 2)
+          const nx = side * (rootSize.width / 2 + groupGap + childSize.width / 2)
           const branch = entry.index % branchCount
           placeSubtree(entry.child, nx, cy, side, 1, branch, rootRecord.id)
           cursor += entry.height
@@ -2140,69 +2264,18 @@ export function computeLayout(root, options = {}) {
     }
   }
 
-  // ---- 同级节点文字首字对齐 ----
-  // 卡片宽度由文字撑开、文字默认居中，所以同一父节点下的子节点虽然竖着排成一列，
-  // 首行文字的起点却各不相同（首行越短越靠右）。这里以「首行文字左边缘」为基准，
-  // 把同一父节点、同一侧的子节点对齐到同一条竖线上；整棵子树一起平移，分支形状不变。
-  function textStartOf(record) {
-    const line = record.textBlocks?.[0]?.lines?.[0]
-    if (!line) return null
-    const align = line.align || record.align || 'center'
-    if (align === 'left') return record.x - record.w / 2 + PAD_X
-    if (align === 'right') return record.x + record.w / 2 - PAD_X - line.width
-    return record.x - line.width / 2
-  }
-
-  function shiftSubtree(node, dx) {
-    const record = byId.get(node.id)
-    if (!record) return
-    record.x += dx
-    if (isCollapsed(node)) return
-    for (const child of node.children || []) shiftSubtree(child, dx)
-  }
-
-  function alignSiblingTextStarts(parent) {
-    if (isCollapsed(parent) || !parent.children?.length) return
-    // 左右两侧各自成列，不能跨父节点的两侧互相拉齐。
-    const groups = new Map()
-    for (const child of parent.children) {
-      const record = byId.get(child.id)
-      if (!record) continue
-      const key = record.side || 0
-      if (!groups.has(key)) groups.set(key, [])
-      groups.get(key).push({ node: child, record })
-    }
-    for (const group of groups.values()) {
-      if (group.length < 2) continue
-      let target = Number.POSITIVE_INFINITY
-      for (const item of group) {
-        const start = textStartOf(item.record)
-        if (start != null && start < target) target = start
-      }
-      if (!Number.isFinite(target)) continue
-      const parentRecord = byId.get(parent.id)
-      for (const item of group) {
-        const start = textStartOf(item.record)
-        if (start == null) continue
-        let dx = target - start
-        if (Math.abs(dx) < 0.5) continue
-        // 只往父节点方向收，且保留最小间距，避免首行极短时卡片压到父节点上。
-        if (parentRecord) {
-          const side = item.record.side || 1
-          const minGap = 22
-          const parentEdge = parentRecord.x + side * (parentRecord.w / 2)
-          const limit = parentEdge + side * (minGap + item.record.w / 2)
-          dx = side > 0 ? Math.max(dx, limit - item.record.x) : Math.min(dx, limit - item.record.x)
+  // 左侧分支与右侧镜像：卡片右边缘贴着分支，文字默认右对齐；
+  // 用户显式设置过对齐的段落仍按设置走，卡片位置与分支长度都不受影响。
+  if (mode === 'left' || mode === 'both') {
+    for (const record of nodes) {
+      if (record.side !== -1) continue
+      record.align = 'right'
+      for (const block of record.textBlocks || []) {
+        for (const line of block.lines || []) {
+          if (!line.alignExplicit) line.align = 'right'
         }
-        if (Math.abs(dx) < 0.5) continue
-        shiftSubtree(item.node, dx)
       }
     }
-    for (const child of parent.children) alignSiblingTextStarts(child)
-  }
-
-  if (mode === 'both' || mode === 'left' || mode === 'right' || mode === 'logic') {
-    alignSiblingTextStarts(root)
   }
 
   const edges = []

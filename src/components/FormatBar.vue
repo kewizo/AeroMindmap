@@ -1,6 +1,7 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { t } from '../i18n'
+import ColorPalette from './ColorPalette.vue'
 import { clickStep, pressStep } from '../utils/stepPress'
 import { editorActions } from '../editor/bridge'
 
@@ -33,37 +34,9 @@ function resetBarScrollSoon() {
 
 const TEXT_COLORS = ['#1F2A44', '#2563EB', '#EAB308', '#DC2626', '#16A34A', '#EC4899']
 const BG_COLORS = ['', '#FFFFFF', '#EEF4FF', '#FFF3E0', '#E8FBF3', '#FDE8EE', '#F3EDFF', '#FFF9C4']
-const MORE_COLORS = [
-  '#171A2B',
-  '#4B5170',
-  '#FFFFFF',
-  '#DC2626',
-  '#EA580C',
-  '#CA8A04',
-  '#16A34A',
-  '#0D9488',
-  '#0891B2',
-  '#2563EB',
-  '#4F46E5',
-  '#7C3AED',
-  '#C026D3',
-  '#DB2777',
-  '#E11D48',
-  '#B45309',
-  '#65A30D',
-  '#059669',
-  '#0284C7',
-  '#4338CA',
-  '#9333EA',
-  '#BE123C',
-  '#64748B',
-  '#F59E0B',
-]
 
-const paletteOpen = ref(false)
-const paletteBtn = ref(null)
-const palettePanel = ref(null)
-const palettePos = ref({ left: 0, top: 0 })
+// 调色板弹窗：'' 关闭；'color' 文字颜色；'bg' 节点底色。两者共用同一个组件。
+const paletteMode = ref('')
 
 const aligns = computed(() => [
   { value: 'left', label: t('左对齐'), path: 'M4 6h16M4 12h10M4 18h12' },
@@ -127,47 +100,18 @@ function changeSize(delta) {
   if (next !== size.value) apply('size', next)
 }
 
-function togglePalette() {
-  if (paletteOpen.value) {
-    paletteOpen.value = false
-    return
-  }
-  const rect = paletteBtn.value?.getBoundingClientRect()
-  if (!rect) return
-  const width = 200
-  const height = 150
-  const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - width - 8))
-  const top =
-    rect.bottom + height + 8 > window.innerHeight ? Math.max(8, rect.top - height - 8) : rect.bottom + 8
-  palettePos.value = { left, top }
-  paletteOpen.value = true
+// 当前要传给调色板的初始色：文字颜色取光标处颜色，底色取节点底色。
+const paletteValue = computed(() =>
+  paletteMode.value === 'bg' ? props.node.bg || '' : activeTextColor.value || ''
+)
+
+function openPalette(mode) {
+  paletteMode.value = mode
 }
 
-function pickColor(color) {
-  apply('color', color)
-  paletteOpen.value = false
+function onPaletteConfirm(color) {
+  apply(paletteMode.value === 'bg' ? 'bg' : 'color', color)
 }
-
-function onDocPointerDown(event) {
-  if (!paletteOpen.value) return
-  if (paletteBtn.value?.contains(event.target)) return
-  if (palettePanel.value?.contains(event.target)) return
-  paletteOpen.value = false
-}
-
-function onKeyDown(event) {
-  if (event.key === 'Escape') paletteOpen.value = false
-}
-
-onMounted(() => {
-  document.addEventListener('pointerdown', onDocPointerDown, true)
-  document.addEventListener('keydown', onKeyDown)
-})
-
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', onDocPointerDown, true)
-  document.removeEventListener('keydown', onKeyDown)
-})
 </script>
 
 <template>
@@ -268,13 +212,12 @@ onBeforeUnmount(() => {
         @click="apply('color', color)"
       ></button>
       <button
-        ref="paletteBtn"
         class="swatch palette"
-        :title="t('更多文字颜色')"
-        :aria-label="t('更多文字颜色')"
-        :aria-expanded="paletteOpen"
+        :title="t('打开调色板')"
+        :aria-label="t('文字颜色调色板')"
+        :aria-expanded="paletteMode === 'color'"
         @mousedown.prevent
-        @click="togglePalette"
+        @click="openPalette('color')"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 3a9 9 0 1 0 0 18h1.4a1.8 1.8 0 0 0 1.2-3.1 1.8 1.8 0 0 1 1.2-3.1h1.6A3.6 3.6 0 0 0 21 11.2 8.2 8.2 0 0 0 12 3Z" />
@@ -284,28 +227,6 @@ onBeforeUnmount(() => {
         </svg>
       </button>
     </div>
-
-    <Teleport to="body">
-      <div
-        v-if="paletteOpen"
-        ref="palettePanel"
-        class="color-popover"
-        :style="{ left: `${palettePos.left}px`, top: `${palettePos.top}px` }"
-        @pointerdown.stop="onInteract"
-      >
-        <button
-          v-for="color in MORE_COLORS"
-          :key="color"
-          class="color-dot"
-          :class="{ active: isColorActive(color) }"
-          :style="{ background: color }"
-          :title="color"
-          :aria-label="t('文字颜色 {color}', { color })"
-          @mousedown.prevent
-          @click="pickColor(color)"
-        ></button>
-      </div>
-    </Teleport>
 
     <template v-if="!hideBg">
       <span class="fmt-sep"></span>
@@ -323,7 +244,30 @@ onBeforeUnmount(() => {
           @mousedown.prevent
           @click="apply('bg', color)"
         ></button>
+        <button
+          class="swatch palette"
+          :title="t('打开调色板')"
+          :aria-label="t('节点背景调色板')"
+          :aria-expanded="paletteMode === 'bg'"
+          @mousedown.prevent
+          @click="openPalette('bg')"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a9 9 0 1 0 0 18h1.4a1.8 1.8 0 0 0 1.2-3.1 1.8 1.8 0 0 1 1.2-3.1h1.6A3.6 3.6 0 0 0 21 11.2 8.2 8.2 0 0 0 12 3Z" />
+            <circle cx="7.5" cy="10" r="1" fill="currentColor" stroke="none" />
+            <circle cx="10.5" cy="6.8" r="1" fill="currentColor" stroke="none" />
+            <circle cx="15" cy="7.2" r="1" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
       </div>
     </template>
+
+    <ColorPalette
+      v-if="paletteMode"
+      :mode="paletteMode"
+      :value="paletteValue"
+      @confirm="onPaletteConfirm"
+      @close="paletteMode = ''"
+    />
   </div>
 </template>

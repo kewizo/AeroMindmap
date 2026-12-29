@@ -18,7 +18,7 @@ import {
   removeNode,
   select,
   setNodeAlignAll,
-  setNodeImage,
+  addNodeImages,
   setNodeLineAlign,
   setNodeLink,
   setTableCellAlign,
@@ -410,23 +410,35 @@ function pickImage(row) {
 }
 
 function onImageChange(event) {
-  const file = event.target.files?.[0]
+  const files = Array.from(event.target.files || [])
   event.target.value = ''
   const targetId = imageTargetId.value
-  if (!file || !targetId) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    const image = new Image()
-    image.onload = () => {
-      setNodeImage(targetId, {
-        src: reader.result,
-        w: image.naturalWidth,
-        h: image.naturalHeight,
-      })
-    }
-    image.src = String(reader.result)
-  }
-  reader.readAsDataURL(file)
+  if (!files.length || !targetId) return
+  // 与画布一致：大纲里插入图片同样是追加，不清掉节点已有的图片。
+  Promise.all(
+    files.map(
+      (file) =>
+        new Promise((resolve) => {
+          const reader = new FileReader()
+          reader.onload = () => {
+            const image = new Image()
+            image.onload = () =>
+              resolve({
+                src: String(reader.result),
+                w: image.naturalWidth,
+                h: image.naturalHeight,
+              })
+            image.onerror = () => resolve(null)
+            image.src = String(reader.result)
+          }
+          reader.onerror = () => resolve(null)
+          reader.readAsDataURL(file)
+        })
+    )
+  ).then((list) => {
+    const valid = list.filter(Boolean)
+    if (valid.length) addNodeImages(targetId, valid)
+  })
 }
 
 function clampTableCount(value) {
@@ -452,6 +464,8 @@ function confirmTablePick() {
 }
 
 const mediaMenuOpen = ref(false)
+// 九宫格按钮：只有自己的菜单/弹层打开期间才保持高亮，其余时候仅按下瞬间反馈。
+const mediaPressed = ref(false)
 const mediaMenuPos = ref({ left: 0, top: 0 })
 // 九宫格按钮的菜单：根层（插入 / 表格工具 / 图片工具）与插入次级菜单两层。
 const menuView = ref('root')
@@ -461,6 +475,16 @@ const linkDraft = ref('')
 const adjustOpen = ref(false)
 const imageToolsOpen = ref(false)
 const linkToolOpen = ref(false)
+
+// 菜单或由它打开的工具弹层还在，按钮就保持高亮；全部关闭后回到常态。
+const mediaBtnActive = computed(
+  () =>
+    mediaMenuOpen.value ||
+    mediaPressed.value ||
+    adjustOpen.value ||
+    imageToolsOpen.value ||
+    linkToolOpen.value
+)
 
 const selectedTable = computed(() => selectedRow.value?.node?.table || null)
 const selectedImage = computed(() => selectedRow.value?.node?.image || null)
@@ -703,13 +727,18 @@ function linkStyle(row) {
           </svg>
         </button>
         <button
-          class="fmt-btn"
+          class="fmt-btn media-btn"
+          :class="{ active: mediaBtnActive }"
           :title="t('插入与工具')"
           :aria-label="t('插入与工具')"
           :aria-haspopup="'menu'"
           :aria-expanded="mediaMenuOpen ? 'true' : 'false'"
           :disabled="!selectedRow"
           @mousedown.prevent
+          @pointerdown="mediaPressed = true"
+          @pointerup="mediaPressed = false"
+          @pointercancel="mediaPressed = false"
+          @pointerleave="mediaPressed = false"
           @click="openMediaMenu"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -775,7 +804,7 @@ function linkStyle(row) {
       </div>
     </div>
 
-    <input ref="fileInput" type="file" accept="image/*" hidden @change="onImageChange" />
+    <input ref="fileInput" type="file" accept="image/*" multiple hidden @change="onImageChange" />
 
     <Teleport to=".app">
       <div v-if="mediaMenuOpen" class="outline-media-layer" @click.self="closeMediaMenu">

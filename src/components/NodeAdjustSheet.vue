@@ -10,10 +10,11 @@ import {
   removeNodeImage,
   removeNodeTable,
   resizeTable,
+  setNodeImageLayout,
+  setNodeImageSize,
   state,
   tableFocus,
   updateNodeBranchStyle,
-  updateNodeImageSize,
   updateNodeTable,
   updateNodeTableLive,
 } from '../store/mindmap'
@@ -29,8 +30,50 @@ const ROW_MAX = 160
 const hit = computed(() => findNode(state.selectedId))
 const node = computed(() => hit.value?.node || null)
 const image = computed(() => node.value?.image || null)
+// 多图：图片工具作用于“当前选中的那张”，没有选中任何图片时作用于节点内全部图片。
+const images = computed(() => node.value?.images || (node.value?.image ? [node.value.image] : []))
+const imageIndex = computed(() => {
+  const focus = state.imageFocus
+  if (!node.value || focus.nodeId !== node.value.id) return -1
+  return focus.index >= 0 && focus.index < images.value.length ? focus.index : -1
+})
+const activeImage = computed(() =>
+  imageIndex.value >= 0 ? images.value[imageIndex.value] : null
+)
 const table = computed(() => node.value?.table || null)
-const imageWidth = computed(() => Math.round(image.value?.displayW || image.value?.w || 0))
+// 多图统一尺寸：垂直排列显示统一宽度，水平排列显示统一行高（与布局同一份规则）。
+const imageWidth = computed(() => {
+  const first = images.value[0]
+  if (!first) return 0
+  const naturalW = Math.max(1, Number(first.w) || 1)
+  const naturalH = Math.max(1, Number(first.h) || 1)
+  const stored = Number(node.value?.imageSize)
+  if (stored > 0) return Math.round(stored)
+  const base = Math.max(24, Math.min(imageCap.value, Number(first.displayW) || naturalW))
+  return Math.round(node.value?.imageLayout === 'horizontal' ? (base * naturalH) / naturalW : base)
+})
+// 与布局一致：根节点图片上限 312，其余 276，滑块不再给出会被布局裁掉的数值。
+const imageCap = computed(() => {
+  let depth = 0
+  let cursor = hit.value?.parent || null
+  while (cursor) {
+    depth += 1
+    cursor = findNode(cursor.id)?.parent || null
+  }
+  return depth === 0 ? 312 : 276
+})
+// 水平排列的统一值实际是行高：按各图宽高比反推可用行高，滑块给出的值不会被布局再裁小。
+const imageSizeMax = computed(() => {
+  const cap = imageCap.value
+  if (node.value?.imageLayout !== 'horizontal' || images.value.length < 2) return cap
+  const ratioSum = images.value.reduce((sum, item) => {
+    const naturalW = Math.max(1, Number(item.w) || 1)
+    const naturalH = Math.max(1, Number(item.h) || 1)
+    return sum + naturalW / naturalH
+  }, 0)
+  const available = cap - 2 * (images.value.length - 1)
+  return Math.max(24, Math.min(cap, Math.floor(available / Math.max(0.001, ratioSum))))
+})
 const hasBranch = computed(() => !!hit.value?.parent)
 const branchLine = computed(() => node.value?.style?.branchLine || 'solid')
 const branchArrow = computed(() => node.value?.style?.branchArrow || 'none')
@@ -96,7 +139,17 @@ function syncTableToEditor() {
 }
 
 function setImageWidth(event) {
-  updateNodeImageSize(state.selectedId, Number(event.target.value))
+  setNodeImageSize(state.selectedId, Number(event.target.value))
+}
+
+// 排列方式只对「节点内多张图且未单独选中某张」生效：单张图没有排列概念。
+const canArrange = computed(() => images.value.length > 1 && imageIndex.value < 0)
+const imageLayout = computed(() =>
+  node.value?.imageLayout === 'horizontal' ? 'horizontal' : 'vertical'
+)
+
+function setImageLayout(value) {
+  setNodeImageLayout(state.selectedId, value)
 }
 
 function setBranchLine(value) {
@@ -258,7 +311,7 @@ function confirmUnify() {
 }
 
 function removeImage() {
-  removeNodeImage(state.selectedId)
+  removeNodeImage(state.selectedId, imageIndex.value)
 }
 
 function removeTable() {
@@ -319,19 +372,39 @@ function removeTable() {
         <div v-if="image" class="settings-group">
           <div class="settings-label">
             <span>{{ t('图片大小') }}</span>
-            <small>{{ imageWidth }}px</small>
+            <small>
+              {{ imageWidth }}px ·
+              {{ activeImage ? t('第 {index} / {total} 张', { index: imageIndex + 1, total: images.length }) : t('全部 {total} 张', { total: images.length }) }}
+            </small>
           </div>
           <input
             class="adjust-range"
             type="range"
             min="24"
-            max="208"
+            :max="imageSizeMax"
             step="2"
             :value="imageWidth"
-            :aria-label="t('图片显示宽度')"
+            :aria-label="imageLayout === 'horizontal' ? t('图片显示高度') : t('图片显示宽度')"
             @input="setImageWidth"
           />
-          <button class="adjust-remove" @click="removeImage">{{ t('删除图片') }}</button>
+          <div v-if="canArrange" class="adjust-field">
+            <span class="adjust-field-label">{{ t('排列方式') }}</span>
+            <div class="segmented adjust-segmented" role="group" :aria-label="t('排列方式')">
+              <button
+                :class="{ active: imageLayout === 'vertical' }"
+                :aria-pressed="imageLayout === 'vertical'"
+                @click="setImageLayout('vertical')"
+              >{{ t('垂直') }}</button>
+              <button
+                :class="{ active: imageLayout === 'horizontal' }"
+                :aria-pressed="imageLayout === 'horizontal'"
+                @click="setImageLayout('horizontal')"
+              >{{ t('水平') }}</button>
+            </div>
+          </div>
+          <button class="adjust-remove" @click="removeImage">
+            {{ activeImage ? t('删除这张图片') : t('删除全部图片') }}
+          </button>
         </div>
 
         <div v-if="table" class="settings-group">

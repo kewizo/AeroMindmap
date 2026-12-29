@@ -22,7 +22,8 @@ export function createStyle() {
     bold: null,
     italic: false,
     underline: false,
-    align: 'center',
+    // 节点文字默认水平左对齐，同级节点首字才落在同一条竖线上。
+    align: 'left',
     bg: '',
     letterSpacing: 0,
     lineSpacing: 0,
@@ -93,9 +94,9 @@ export function normalizeTable(table) {
   return { rows, cols, cells, cellHtml, colWidths, rowHeights, aligns, valigns }
 }
 
-export function normalizeParagraphs(list, fallbackAlign = 'center') {
+export function normalizeParagraphs(list, fallbackAlign = 'left') {
   const source = Array.isArray(list) ? list : []
-  const fallback = isValidAlign(fallbackAlign) ? fallbackAlign : 'center'
+  const fallback = isValidAlign(fallbackAlign) ? fallbackAlign : 'left'
   const result = source.map((item) => ({
     text: String(item?.text ?? ''),
     align: isValidAlign(item?.align) ? item.align : fallback,
@@ -109,7 +110,7 @@ export function normalizeParagraphs(list, fallbackAlign = 'center') {
 
 /** 老文档迁移：按换行拆段，对齐沿用 lineAligns，缺省用节点默认对齐。 */
 export function paragraphsFromLegacy(node) {
-  const fallback = isValidAlign(node?.style?.align) ? node.style.align : 'center'
+  const fallback = isValidAlign(node?.style?.align) ? node.style.align : 'left'
   const lines = String(node?.text ?? '').split('\n')
   const aligns = Array.isArray(node?.lineAligns) ? node.lineAligns : []
   const richLines = node?.rich ? splitRichLines(node.rich) : []
@@ -150,7 +151,7 @@ export function applyParagraphsToNode(node, list, fallbackAlign) {
     ? fallbackAlign
     : isValidAlign(node.style?.align)
       ? node.style.align
-      : 'center'
+      : 'left'
   node.paragraphs = normalizeParagraphs(list, defaultAlign)
   node.text = paragraphsToText(node.paragraphs)
   node.rich = paragraphsToRich(node.paragraphs)
@@ -183,7 +184,7 @@ export function normalizeHighlightRanges(ranges, length) {
 export function createNode(text = '新主题', children = []) {
   const paragraphs = String(text ?? '')
     .split('\n')
-    .map((line) => ({ text: line, align: 'center', html: '' }))
+    .map((line) => ({ text: line, align: 'left', html: '' }))
   return {
     id: uid(),
     text: paragraphsToText(paragraphs),
@@ -193,6 +194,11 @@ export function createNode(text = '新主题', children = []) {
     style: createStyle(),
     rich: '',
     image: null,
+    images: [],
+    // 多图排列：vertical 上下堆叠（默认），horizontal 左右并排。
+    imageLayout: 'vertical',
+    // 多图统一尺寸：垂直排列为统一宽度、水平排列为统一行高，0 表示按首图自适应推导。
+    imageSize: 0,
     table: null,
     link: '',
     note: '',
@@ -257,7 +263,8 @@ export function cloneNode(node) {
     : paragraphsFromLegacy(node)
   ).map((item) => ({
     text: String(item.text ?? ''),
-    align: isValidAlign(item.align) ? item.align : 'center',
+    align: isValidAlign(item.align) ? item.align : 'left',
+    alignExplicit: item?.alignExplicit === true,
     html: typeof item.html === 'string' ? item.html : '',
   }))
   return {
@@ -268,6 +275,11 @@ export function cloneNode(node) {
     style,
     rich: paragraphsToRich(paragraphs),
     image: node.image && node.image.src ? { ...node.image } : null,
+    images: (Array.isArray(node.images) ? node.images : node.image ? [node.image] : [])
+      .filter((item) => item && item.src)
+      .map((item) => ({ ...item })),
+    imageLayout: node.imageLayout === 'horizontal' ? 'horizontal' : 'vertical',
+    imageSize: Number(node.imageSize) > 0 ? Math.round(Number(node.imageSize)) : 0,
     table: normalizeTable(node.table),
     link: node.link || '',
     note: typeof node.note === 'string' ? node.note : '',
@@ -281,7 +293,9 @@ export function normalizeNode(node) {
   node.collapsed = !!node.collapsed
   node.style = { ...createStyle(), ...(node.style || {}) }
   if (typeof node.style.bold === 'string') node.style.bold = node.style.bold === 'true'
-  if (!['left', 'center', 'right'].includes(node.style.align)) node.style.align = 'center'
+  // 默认水平对齐改为左对齐：历史上 style.align 会被自动写成 center，
+  // 不能再当作“用户显式设置”。显式对齐只认段落上的 alignExplicit 标记。
+  node.style.align = 'left'
   node.style.letterSpacing = Number(node.style.letterSpacing) || 0
   node.style.lineSpacing = Number(node.style.lineSpacing) || 0
   node.style.branchLine = normalizeBranchLine(node.style.branchLine)
@@ -289,7 +303,7 @@ export function normalizeNode(node) {
   if (!isValidVAlign(node.style.vAlign)) node.style.vAlign = 'middle'
   if (typeof node.rich !== 'string') node.rich = ''
 
-  const fallbackAlign = isValidAlign(node.style.align) ? node.style.align : 'center'
+  const fallbackAlign = isValidAlign(node.style.align) ? node.style.align : 'left'
   const hadParagraphs = Array.isArray(node.paragraphs) && node.paragraphs.length > 0
   if (!hadParagraphs) {
     if (typeof node.text !== 'string') node.text = '中心主题'
@@ -301,6 +315,10 @@ export function normalizeNode(node) {
       node.paragraphs[0].html = node.rich
     }
   }
+  // 没有显式对齐标记的段落统一回到默认左对齐（含老文档里被自动写成 center 的段落）。
+  node.paragraphs = node.paragraphs.map((item) =>
+    item.alignExplicit === true ? item : { ...item, align: 'left' }
+  )
   node.text = paragraphsToText(node.paragraphs)
   node.rich = paragraphsToRich(node.paragraphs)
   delete node.lineAligns
@@ -313,10 +331,30 @@ export function normalizeNode(node) {
   if (typeof node.link !== 'string') node.link = ''
   if (typeof node.note !== 'string') node.note = ''
   node.listKind = node.listKind === 'ol' ? 'ol' : node.listKind === 'ul' ? 'ul' : null
-  if (!node.image || typeof node.image !== 'object' || !node.image.src) node.image = null
-  if (node.image && node.image.displayW !== undefined) {
-    node.image.displayW = Math.max(24, Number(node.image.displayW) || 0)
-  }
+  // 节点支持多图：统一归一化成 images 列表，首图同时写回 node.image 兼容旧逻辑与旧导出。
+  const rawImages = Array.isArray(node.images) ? node.images : node.image ? [node.image] : []
+  node.images = rawImages
+    .filter((item) => item && typeof item === 'object' && item.src)
+    .map((item) => {
+      const naturalW = Math.max(1, Number(item.w) || 1)
+      const naturalH = Math.max(1, Number(item.h) || 1)
+      // 自适应尺寸：没存过显示宽度时按原图自然像素宽（只有超上限才等比缩小），
+      // 不再默认按最大尺寸落库；276 与子节点布局上限一致，用户显式设置的值仍可到 312。
+      const stored = Number(item.displayW)
+      const displayW =
+        item.displayW !== undefined && Number.isFinite(stored) && stored > 0
+          ? Math.max(24, Math.min(312, Math.round(stored)))
+          : Math.max(24, Math.min(276, Math.round(naturalW)))
+      return { src: String(item.src), w: naturalW, h: naturalH, displayW }
+    })
+  node.image = node.images[0] || null
+  node.imageLayout = node.imageLayout === 'horizontal' ? 'horizontal' : 'vertical'
+  // 多图统一尺寸：未存过（老文档/新插入）保持 0，由布局按首图显示宽度推导。
+  const storedSize = Number(node.imageSize)
+  node.imageSize =
+    Number.isFinite(storedSize) && storedSize > 0
+      ? Math.max(24, Math.min(312, Math.round(storedSize)))
+      : 0
   if (node.table && typeof node.table === 'object') {
     node.table = normalizeTable(node.table)
   } else {
