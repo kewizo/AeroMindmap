@@ -1114,6 +1114,12 @@ function domCard(node) {
 
 function cardStyle(node) {
   const style = rectStyle(node)
+  // 描边用内阴影而不是 border：border 会吃掉内容区宽度（1.3~2.2px），
+  // 导致左右留白不对称、文字被裁切；内阴影不参与盒模型。
+  const outerShadow =
+    node.depth === 0
+      ? '0 8px 18px -10px rgba(24, 35, 78, 0.45)'
+      : '0 2px 6px -3px rgba(24, 35, 78, 0.18)'
   return {
     left: `${node.x}px`,
     top: `${node.y}px`,
@@ -1121,11 +1127,10 @@ function cardStyle(node) {
     height: `${cardH(node)}px`,
     borderRadius: `${style.rx}px`,
     background: style.fill,
-    border: style.strokeWidth ? `${style.strokeWidth}px solid ${style.stroke}` : 'none',
-    boxShadow:
-      node.depth === 0
-        ? '0 8px 18px -10px rgba(24, 35, 78, 0.45)'
-        : '0 2px 6px -3px rgba(24, 35, 78, 0.18)',
+    border: 'none',
+    boxShadow: style.strokeWidth
+      ? `inset 0 0 0 ${style.strokeWidth}px ${style.stroke}, ${outerShadow}`
+      : outerShadow,
   }
 }
 
@@ -1206,16 +1211,10 @@ function cardCellSegmentStyle(segment) {  const style = {
   return style
 }
 
-// 文本块按布局给出的段落中心（textOffsetY）定位，块内换行/对齐直接用 layout 结果。
+// 文本块定位：带图片/表格时按布局给出的段落中心（textOffsetY）精确堆叠；
+// 纯文字节点直接交给 flex 在卡片内容区内居中，上下留白不受高度取整影响，严格相等。
 function cardTextStyle(node, block) {
-  const offset = block?.textOffsetY || 0
-  return {
-    top: `calc(50% + ${offset}px)`,
-    bottom: 'auto',
-    left: '0',
-    right: '0',
-    height: 'auto',
-    transform: 'translateY(-50%)',
+  const style = {
     padding: `${NODE_PAD_Y}px ${NODE_PAD_X}px`,
     fontSize: `${node.fontSize}px`,
     lineHeight: `${node.lineHeight}px`,
@@ -1225,6 +1224,22 @@ function cardTextStyle(node, block) {
     textDecoration: node.underline ? 'underline' : 'none',
     color: nodeTextColor(node),
   }
+  const hasMedia = !!(node.images?.length || node.table)
+  if (hasMedia) {
+    const offset = block?.textOffsetY || 0
+    return {
+      ...style,
+      top: `calc(50% + ${offset}px)`,
+      bottom: 'auto',
+      left: '0',
+      right: '0',
+      height: 'auto',
+      transform: 'translateY(-50%)',
+    }
+  }
+  style.justifyContent =
+    node.vAlign === 'top' ? 'flex-start' : node.vAlign === 'bottom' ? 'flex-end' : 'center'
+  return style
 }
 
 function cardLineStyle(node, line) {

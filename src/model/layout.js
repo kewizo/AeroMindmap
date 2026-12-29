@@ -1828,19 +1828,22 @@ export function computeLayout(root, options = {}) {
             : block.data.height
       return total + blockHeight + (index ? blockGap : 0)
     }, 0)
-    // 卡片宽度紧贴最长一行：左右各 14px 内边距，不再额外加 2px 余量，
-    // 否则默认左对齐时右侧会明显多出一截留白。空文字节点才用最小宽度兜底。
+    // 卡片宽度紧贴最长一行：内容区宽 = 最长行宽，左右各 14px 内边距。
+    // 卡片描边改成内阴影（不占内容区），所以这里不再为边框预留像素，
+    // 也不用 ceil 向上取整，避免右侧多出 0.1~1px 的视觉空白。
     const width = Math.max(
       textWidth > 0
-        ? Math.ceil(textWidth) + PAD_X * 2
+        ? textWidth + PAD_X * 2
         : isRoot
           ? ROOT_MIN_W
           : MIN_W,
-      mediaWidth ? Math.ceil(mediaWidth) + PAD_X * 2 : 0
+      mediaWidth ? mediaWidth + PAD_X * 2 : 0
     )
+    // 高度同样按“内容 + 上下内边距”计算，只做 1px 级取整防止半像素裁切；
+    // 文字块始终居中，上下留白相等。
     const height = Math.max(
       isRoot ? ROOT_H : NODE_MIN_H,
-      Math.ceil(contentHeight + PAD_Y * 2 + 2)
+      Math.ceil(contentHeight + PAD_Y * 2)
     )
 
     const imageRects = []
