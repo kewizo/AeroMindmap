@@ -88,7 +88,6 @@ let layoutViewportBaseline = 0
 const editorBox = ref({ w: 0, h: 0 })
 const editorAutoGrow = ref(false)
 const editorEmpty = ref(false)
-const editorPlaceholder = ref('')
 let freshEditActive = false
 let freshFallbackParagraphs = null
 let editorBaseSnapshot = ''
@@ -2488,9 +2487,16 @@ function commitEdit() {
   commitEditorSession(state.editingId)
 }
 
-function onEditorModelUpdate(payload) {
-  if (!state.editingId) return
-  setNodeEditorLive(state.editingId, payload.paragraphs, payload.highlightRanges, payload.table)
+// 实时内容只写回它所属的节点：编辑器实例按节点挂载，切换节点时旧实例可能补发一次
+// blur/update，若按 state.editingId 写入就会把上一个节点的内容灌进新节点。
+function onEditorModelUpdate(nodeId, payload) {
+  if (!nodeId) return
+  setNodeEditorLive(nodeId, payload.paragraphs, payload.highlightRanges, payload.table)
+}
+
+function onEditorCommit(nodeId) {
+  if (!nodeId || state.editingId !== nodeId) return
+  commitEditorSession(nodeId)
 }
 
 /**
@@ -2536,7 +2542,10 @@ function applyParagraphAlignToDom(index, value) {
   if (block) block.style.textAlign = value
 }
 
-function onEditorBlur() {
+function onEditorBlur(nodeId) {
+  // 失焦的实例已经不是当前编辑节点（切换节点时旧实例被卸载）：
+  // 它的内容早已实时同步并提交过，这里不能再提交，否则会写到新节点上。
+  if (nodeId && state.editingId && nodeId !== state.editingId) return
   if (suppressEditorBlur || toolbarInteracting || panelHoldingEditing) return
   // 手势进行中/刚结束时浏览器可能强制 blur（触控、指针捕获、重排），
   // 这种 blur 不代表用户离开编辑器：不提交，立刻把焦点和选区还回去。
@@ -2550,7 +2559,7 @@ function onEditorBlur() {
     restoreEditingFocus()
     return
   }
-  commitEdit()
+  commitEditorSession(nodeId || state.editingId)
 }
 
 // 编辑中点击图片/表格（含单元格、缩放把手）时不要先结束编辑。
@@ -2637,17 +2646,6 @@ function editorIsEmpty() {
   return !el.textContent.replace(/\u200b/g, '').trim()
 }
 
-function isPlaceholderNode(node) {
-  const paragraphs =
-    Array.isArray(node.paragraphs) && node.paragraphs.length
-      ? node.paragraphs
-      : [{ text: node.text || '' }]
-  return paragraphs.every((item) => {
-    const text = String(item.text || '').trim()
-    return !text || text === '新主题'
-  })
-}
-
 function onEditorInput() {
   editorAutoGrow.value = true
   captureEditorSelection()
@@ -2655,7 +2653,6 @@ function onEditorInput() {
   // 不在输入时用容器宽度覆盖测量值：容器宽度依赖编辑内容，覆盖后节点只能变大不能缩小。
   const empty = editorIsEmpty()
   editorEmpty.value = empty
-  editorPlaceholder.value = freshEditActive && empty ? '新主题' : ''
 }
 
 /**
@@ -3052,7 +3049,6 @@ watch(
     editorAutoGrow.value = false
     editorBox.value = { w: 0, h: 0 }
     editorEmpty.value = false
-    editorPlaceholder.value = ''
     freshFallbackParagraphs = null
     editorPendingStyle = null
     if (!id) {
@@ -3753,11 +3749,11 @@ defineExpose({ fitView, zoomIn, zoomOut, handleBack, focusNodeById })
           >
             <NodeEditorOverlay
               :ref="setNodeEditor"
-              @update="onEditorModelUpdate"
+              @update="onEditorModelUpdate(node.id, $event)"
               @measure="onEditorMeasure"
-              @commit="commitEdit"
+              @commit="onEditorCommit(node.id)"
               @cancel="cancelEditing"
-              @blur="onEditorBlur"
+              @blur="onEditorBlur(node.id)"
               @history="onEditorHistory"
               @style="applyEditingNodeStyle"
               @cell="onEditorCell"

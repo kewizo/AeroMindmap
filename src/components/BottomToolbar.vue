@@ -98,6 +98,10 @@ function releaseLineBreak() {
 // “工具”（四宫格）按钮不代表任何持续状态：只在按下瞬间高亮，松手立即恢复，
 // 打开工具面板期间也不保持高亮。
 const toolPressed = ref(false)
+// “居中显示”也不代表任何持续状态：与换行、工具按钮一样只在按下瞬间高亮。
+const fitPressed = ref(false)
+// “收起/展开”同理：只在按下时闪一下，松开后由节点真实折叠状态决定图标，不再常亮。
+const collapsePressed = ref(false)
 
 // 打开工具面板不结束编辑：面板调整实时写回节点，关闭后光标与选区仍在原处。
 function openAdjust() {
@@ -515,10 +519,15 @@ function removeLink() {
       </button>
 
       <button
-        class="tool-btn"
+        class="tool-btn collapse-btn"
+        :class="{ active: collapsePressed }"
         :title="selected?.collapsed ? t('展开分支') : t('收起分支')"
         :aria-label="t('收起或展开')"
         :disabled="!hasChildren"
+        @pointerdown="collapsePressed = true"
+        @pointerup="collapsePressed = false"
+        @pointercancel="collapsePressed = false"
+        @pointerleave="collapsePressed = false"
         @click="toggleCollapse()"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -543,9 +552,14 @@ function removeLink() {
       </button>
 
       <button
-        class="tool-btn"
+        class="tool-btn fit-btn"
+        :class="{ active: fitPressed }"
         :title="t('居中显示')"
         :aria-label="t('居中显示')"
+        @pointerdown="fitPressed = true"
+        @pointerup="fitPressed = false"
+        @pointercancel="fitPressed = false"
+        @pointerleave="fitPressed = false"
         @click="emit('fit')"
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">

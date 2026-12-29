@@ -871,6 +871,14 @@ body.node-dragging .mind-svg {
     background: none;
     color: var(--ink-2);
   }
+  .tool-btn.fit-btn:hover:not(.active) {
+    background: none;
+    color: var(--ink-2);
+  }
+  .tool-btn.collapse-btn:hover:not(.active) {
+    background: none;
+    color: var(--ink-2);
+  }
 }
 
 .tool-char-btn .tool-char {

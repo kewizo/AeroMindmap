@@ -1828,10 +1828,15 @@ export function computeLayout(root, options = {}) {
             : block.data.height
       return total + blockHeight + (index ? blockGap : 0)
     }, 0)
+    // 卡片宽度紧贴最长一行：左右各 14px 内边距，不再额外加 2px 余量，
+    // 否则默认左对齐时右侧会明显多出一截留白。空文字节点才用最小宽度兜底。
     const width = Math.max(
-      isRoot ? ROOT_MIN_W : MIN_W,
-      Math.ceil(textWidth + PAD_X * 2 + 2),
-      mediaWidth ? Math.ceil(mediaWidth + PAD_X * 2 + 2) : 0
+      textWidth > 0
+        ? Math.ceil(textWidth) + PAD_X * 2
+        : isRoot
+          ? ROOT_MIN_W
+          : MIN_W,
+      mediaWidth ? Math.ceil(mediaWidth) + PAD_X * 2 : 0
     )
     const height = Math.max(
       isRoot ? ROOT_H : NODE_MIN_H,
