@@ -1211,10 +1211,20 @@ function cardCellSegmentStyle(segment) {  const style = {
   return style
 }
 
-// 文本块定位：带图片/表格时按布局给出的段落中心（textOffsetY）精确堆叠；
-// 纯文字节点直接交给 flex 在卡片内容区内居中，上下留白不受高度取整影响，严格相等。
+// 文本块定位：top:50% + translateY(-50%) 做垂直居中，垂直对齐偏移用 margin-top 叠加。
+// 全部是旧 WebView 也支持的写法：不依赖 inset 简写、不依赖父级撑满 + flex 居中、不用 calc()。
+// textOffsetY 由 layout 给出（纯文字 = 0/±余量，带图片/表格 = 堆叠顺序），与导出完全同源。
 function cardTextStyle(node, block) {
-  const style = {
+  const offset = block?.textOffsetY || 0
+  return {
+    top: '50%',
+    bottom: 'auto',
+    left: '0',
+    right: '0',
+    height: 'auto',
+    marginTop: `${offset}px`,
+    transform: 'translateY(-50%)',
+    WebkitTransform: 'translateY(-50%)',
     padding: `${NODE_PAD_Y}px ${NODE_PAD_X}px`,
     fontSize: `${node.fontSize}px`,
     lineHeight: `${node.lineHeight}px`,
@@ -1224,22 +1234,6 @@ function cardTextStyle(node, block) {
     textDecoration: node.underline ? 'underline' : 'none',
     color: nodeTextColor(node),
   }
-  const hasMedia = !!(node.images?.length || node.table)
-  if (hasMedia) {
-    const offset = block?.textOffsetY || 0
-    return {
-      ...style,
-      top: `calc(50% + ${offset}px)`,
-      bottom: 'auto',
-      left: '0',
-      right: '0',
-      height: 'auto',
-      transform: 'translateY(-50%)',
-    }
-  }
-  style.justifyContent =
-    node.vAlign === 'top' ? 'flex-start' : node.vAlign === 'bottom' ? 'flex-end' : 'center'
-  return style
 }
 
 function cardLineStyle(node, line) {

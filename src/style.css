@@ -266,7 +266,6 @@ input:focus {
   right: 0;
   bottom: 0;
   left: 0;
-  inset: 0;
   overflow: visible;
   pointer-events: none;
   transform-origin: 0 0;
@@ -282,14 +281,11 @@ input:focus {
 
 .node-card-text {
   position: absolute;
+  /* 只用长写：旧 WebView 不支持 inset 简写，会导致文本块失去铺满定位而贴左上 */
   top: 0;
   right: 0;
   bottom: 0;
   left: 0;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
   box-sizing: border-box;
   overflow: hidden;
 }
@@ -443,7 +439,6 @@ input:focus {
   right: 0;
   bottom: 0;
   left: 0;
-  inset: 0;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
